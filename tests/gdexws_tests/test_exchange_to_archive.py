@@ -19,6 +19,18 @@ def log():
         yield mock
 
 
+@pytest.fixture(autouse=True)
+def boreas():
+    """Stand in for the boreas object store so tests need no credentials or network.
+
+    exchange_to_archive imports these from gdexws.utils at call time,
+    so patching the package attributes is enough. By default no object exists yet.
+    """
+    with patch("gdexws.utils.s3_client") as client, \
+            patch("gdexws.utils.object_exists", return_value=False) as exists:
+        yield client, exists
+
+
 @pytest.fixture
 def roots(tmp_path):
     """Temporary exchange (allowed source) and /gdex/data stand-ins."""

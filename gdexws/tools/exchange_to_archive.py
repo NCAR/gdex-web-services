@@ -229,9 +229,9 @@ def _copy_group(exe, group_key, files, target_args, target, dataset_id, dry_run,
         Copied destinations, and source files that failed.
     """
     # gdexcp runs as gdexdata, so the list must be readable by it (0644);
-    # it is deleted again once gdexcp is done.
-    with tempfile.NamedTemporaryFile("w", prefix=f"{dataset_id}-", suffix=".inputfile.txt",
-                                     delete=False) as listing:
+    # the tmp input file is deleted once gdexcp is done.
+    with tempfile.NamedTemporaryFile(
+        "w", prefix=f"{dataset_id}-", suffix=".inputfile.txt", delete=False) as listing:
         for file_path in files:
             listing.write(f"{file_path}\n")
     try:
@@ -336,6 +336,12 @@ def exchange_to_archive(
     archive_dir = GLADE_DIR / dataset_id
     copied: List[str] = []
     failed: List[Path] = []
+
+    # boreas client, built on first use and shared by all object_exists checks
+    if storage == "object":
+        from gdexws.utils import s3_client
+        boreas_client = s3_client()
+    
     for group_key, group in groups.items():
         # Skip gdexcp for groups without a file pattern
         if not group.get("file_pattern"):
@@ -364,12 +370,54 @@ def exchange_to_archive(
             if storage == "glade":
                 target = f"{archive_dir / folder}/"
                 target_args = ["-t", target, "-m", GDEXCP_THREADS]
-            else:
+            elif storage == "object":
                 prefix = f"{dataset_id}/{folder}/"
                 target = f"{bucket}/{prefix}"
                 target_args = ["-tb", bucket, "-t", prefix, "-m", GDEXCP_THREADS]
-            done, bad = _copy_group(exe, group_key, files, target_args, target, dataset_id,
-                                    dry_run, debug)
+            else:
+                raise ExchangeToArchiveError(f"Unsupported storage type: {storage}")
+
+            # skip files whose name already exists in the target folder/prefix
+            # gdexcp only skip for same size file so a pre-check here is needed ot prevent overwriting existing files
+            copy_files = []
+            skip_files = []
+            for file_path in files:
+                file_name = os.path.basename(file_path)
+                target_file = f"{target}{file_name}"
+                if storage == "glade":
+                    already_exists = os.path.exists(target_file)
+                elif storage == "object":
+                    # imported here so glade-only runs do not need boto3
+                    from gdexws.utils import object_exists
+                    already_exists = object_exists(bucket, f"{prefix}{file_name}", boreas_client)
+                else:
+                    raise ExchangeToArchiveError(f"Unsupported storage type: {storage}")
+                
+                if already_exists:
+                    service_log(
+                        COMMAND_NAME,
+                        "WARNING",
+                        f"File already exists in target folder (skipped): {target_file}",
+                        group=group_key
+                    )
+                    skip_files.append(file_path)
+                    continue
+                copy_files.append(file_path)
+
+            if not copy_files:
+                service_log(COMMAND_NAME, "WARNING", "All files already exist, nothing to copy",
+                            group=group_key, target=target)
+                continue
+            if skip_files:
+                service_log(COMMAND_NAME, "INFO",
+                            f"Skipped {len(skip_files)} file(s) already existing (same name) in target folder",
+                            group=group_key, target=target)
+
+            # execute copy
+            done, bad = _copy_group(
+                exe, group_key, copy_files, target_args, target, dataset_id,
+                dry_run, debug
+            )
             copied.extend(done)
             failed.extend(bad)
 
