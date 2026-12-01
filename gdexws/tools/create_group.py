@@ -16,6 +16,10 @@ from gdexws.utils.auto_group_creation import create
 COMMAND_NAME = "create-group"
 DESCRIPTION = "Generate the group settings JSON for a dataset by scanning its source directory"
 
+# Always left out, on top of any --exclude patterns: the group settings file itself
+# may sit in the source directory and must not be grouped or archived.
+DEFAULT_EXCLUDE = ["group_setting.json"]
+
 
 class CreateGroupError(Exception):
     """Raised when the group settings cannot be generated or saved."""
@@ -52,7 +56,8 @@ def create_group(source: Path, output: Path, existing: Path | None = None, inclu
         that path relative to ``source``. Excluded folders are not scanned, so they
         never become groups. The patterns are saved in each group as
         ``exclude_pattern``, and ``exchange-to-archive`` skips those files too.
-        Default: nothing excluded.
+        ``DEFAULT_EXCLUDE`` (``group_setting.json``) is always added in front.
+        Default: only ``DEFAULT_EXCLUDE``.
     one_group : bool
         Treat the whole source as a single group.
     debug : bool
@@ -79,10 +84,16 @@ def create_group(source: Path, output: Path, existing: Path | None = None, inclu
     if existing is not None and not existing.is_file():
         raise CreateGroupError(f"Existing group settings JSON not found: {existing}")
 
+    exclude_list = list(DEFAULT_EXCLUDE)
+    if exclude is not None:
+        for pattern in exclude:
+            if pattern not in exclude_list:
+                exclude_list.append(pattern)
+
     if debug:
         service_log(COMMAND_NAME, "DEBUG", "Scanning source", source=str(source),
                     existing=str(existing) if existing else None,
-                    include=include, exclude=exclude, one_group=one_group)
+                    include=include, exclude=exclude_list, one_group=one_group)
     try:
         groups = create(
             orignal_data_location=source,
@@ -91,7 +102,7 @@ def create_group(source: Path, output: Path, existing: Path | None = None, inclu
             filename_wcard_list=include,
             one_group=one_group,
             logger=_ServiceLogger(),
-            exclude_list=exclude,
+            exclude_list=exclude_list,
         )
     except ValueError as exc:  # e.g. --one-group with several subdirectories
         raise CreateGroupError(str(exc)) from exc
@@ -117,7 +128,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--exclude", action="append", metavar="PATTERN",
                         help="Folder or file to leave out, e.g. 'tmp*', '*.log' or 'runA/scratch' "
                              "(a name matches at any depth, a path with '/' is relative to "
-                             "--source; repeatable; quote it)")
+                             "--source; repeatable; quote it; group_setting.json is always excluded)")
     parser.add_argument("--one-group", action="store_true",
                         help="Treat the whole source as a single group")
 
