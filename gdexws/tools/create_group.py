@@ -18,7 +18,7 @@ DESCRIPTION = "Generate the group settings JSON for a dataset by scanning its so
 
 # Always left out, on top of any --exclude patterns: the group settings file itself
 # may sit in the source directory and must not be grouped or archived.
-DEFAULT_EXCLUDE = ["group_setting.json"]
+DEFAULT_EXCLUDE = ["group_settings.json"]
 
 
 class CreateGroupError(Exception):
