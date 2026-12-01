@@ -235,31 +235,31 @@ class TestExclude:
     def test_patterns_saved_in_each_group(self, source, tmp_path):
         groups = create_group(source, tmp_path / "groups.json", exclude=["*.log", "tmp"])
         for group in groups.values():
-            assert group["exclude_pattern"] == ["group_setting.json", "*.log", "tmp"]
+            assert group["exclude_pattern"] == ["group_settings.json", "*.log", "tmp"]
 
     def test_no_exclude_saves_default(self, source, tmp_path):
         groups = create_group(source, tmp_path / "groups.json")
         for group in groups.values():
-            assert group["exclude_pattern"] == ["group_setting.json"]
+            assert group["exclude_pattern"] == ["group_settings.json"]
 
     def test_default_exclude_not_duplicated(self, source, tmp_path):
-        groups = create_group(source, tmp_path / "groups.json", exclude=["group_setting.json"])
-        assert groups["runA"]["exclude_pattern"] == ["group_setting.json"]
+        groups = create_group(source, tmp_path / "groups.json", exclude=["group_settings.json"])
+        assert groups["runA"]["exclude_pattern"] == ["group_settings.json"]
 
-    def test_group_setting_json_in_source_is_skipped(self, tmp_path):
-        """A group_setting.json at the source root is excluded, so it raises no warning
+    def test_group_settings_json_in_source_is_skipped(self, tmp_path):
+        """A group_settings.json at the source root is excluded, so it raises no warning
         and is never listed as a group file."""
         src = tmp_path / "src"
-        _make_tree(src, ["run/a.nc", "run/group_setting.json"])
-        groups = create_group(src, src / "group_setting.json", one_group=True)
+        _make_tree(src, ["run/a.nc", "run/group_settings.json"])
+        groups = create_group(src, src / "group_settings.json", one_group=True)
         assert set(groups) == {"run"}
-        assert groups["run"]["exclude_pattern"] == ["group_setting.json"]
+        assert groups["run"]["exclude_pattern"] == ["group_settings.json"]
 
     def test_existing_excludes_are_kept_and_merged(self, source, tmp_path):
         first = tmp_path / "first.json"
         create_group(source, first, exclude=["*.log"])
         groups = create_group(source, tmp_path / "second.json", existing=first, exclude=["tmp"])
-        assert groups["runA"]["exclude_pattern"] == ["group_setting.json", "*.log", "tmp"]
+        assert groups["runA"]["exclude_pattern"] == ["group_settings.json", "*.log", "tmp"]
 
     def test_one_group_skips_excluded_folder(self, tmp_path):
         """With tmp excluded, src has a single folder left to descend into."""
@@ -267,7 +267,7 @@ class TestExclude:
         _make_tree(src, ["run/a.nc", "tmp/x.nc"])
         groups = create_group(src, tmp_path / "groups.json", one_group=True, exclude=["tmp"])
         assert set(groups) == {"run"}
-        assert groups["run"]["exclude_pattern"] == ["group_setting.json", "tmp"]
+        assert groups["run"]["exclude_pattern"] == ["group_settings.json", "tmp"]
 
 
 class TestErrors:
