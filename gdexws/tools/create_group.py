@@ -18,7 +18,7 @@ DESCRIPTION = "Generate the group settings JSON for a dataset by scanning its so
 
 # Always left out, on top of any --exclude patterns: the group settings file itself
 # may sit in the source directory and must not be grouped or archived.
-DEFAULT_EXCLUDE = ["group_setting.json"]
+DEFAULT_EXCLUDE = ["group_settings.json"]
 
 
 class CreateGroupError(Exception):
@@ -56,7 +56,7 @@ def create_group(source: Path, output: Path, existing: Path | None = None, inclu
         that path relative to ``source``. Excluded folders are not scanned, so they
         never become groups. The patterns are saved in each group as
         ``exclude_pattern``, and ``exchange-to-archive`` skips those files too.
-        ``DEFAULT_EXCLUDE`` (``group_setting.json``) is always added in front.
+        ``DEFAULT_EXCLUDE`` (``group_settings.json``) is always added in front.
         Default: only ``DEFAULT_EXCLUDE``.
     one_group : bool
         Treat the whole source as a single group.
@@ -128,7 +128,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--exclude", action="append", metavar="PATTERN",
                         help="Folder or file to leave out, e.g. 'tmp*', '*.log' or 'runA/scratch' "
                              "(a name matches at any depth, a path with '/' is relative to "
-                             "--source; repeatable; quote it; group_setting.json is always excluded)")
+                             "--source; repeatable; quote it; group_settings.json is always excluded)")
     parser.add_argument("--one-group", action="store_true",
                         help="Treat the whole source as a single group")
 
