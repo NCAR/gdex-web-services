@@ -1,3 +1,10 @@
+# DEPRECATED: this file is no longer needed and will be removed.
+# Install gdexws with its "hpc" extra instead (defined in gdexws/pyproject.toml):
+#   /glade/u/home/gdexdata/gdexwsenv/bin/python -m pip install "gdexws[hpc]>=0.1.1"
+# Upgrade every package, the rda-python-* ones included:
+#   /glade/u/home/gdexdata/gdexwsenv/bin/python -m pip install --upgrade --upgrade-strategy eager "gdexws[hpc]>=0.1.1"
+# The setup notes below are kept for reference; gdexws/README.md is the current guide.
+#
 # Environment for running gdexws on the HPC.
 # - /glade/u/home/gdexdata/gdexwsenv
 #
@@ -20,7 +27,7 @@
 #   pywrapper-install --pgstart --username gdexdata   # create pgstart_gdexdata
 #   pywrapper-install -l all   # pywrapper-install -l creates the dsarch/gdexcp symlinks as gdexdata through pgstart_gdexdata
 #
-# Runtime dependencies are pulled in from gdexws's package metadata.
+# Runtime dependencies, including the hpc extra (rda-python-*), are pulled in from gdexws's package metadata.
 # System tools setfacl/getfacl (OS package "acl") must be on PATH.  
 #
 # Crontab setup for ONLY upgrading gdexws tool (in the "gdexdata" cron)
@@ -28,8 +35,8 @@
 # 0 3 * * * (date; /glade/u/home/gdexdata/gdexwsenv/bin/python -m pip install --upgrade --disable-pip-version-check "gdexws>=0.1.1") >> /glade/u/home/gdexdata/gdexwsenv-upgrade.log 2>&1
 #
 # Manual upgrade of all packages (as gdexdata: sudo -iu gdexdata)
-# 1. Upgrade every package to the versions required in this file
-#   /glade/u/home/gdexdata/gdexwsenv/bin/python -m pip install --upgrade -r https://raw.githubusercontent.com/NCAR/gdex-web-services/main/gdexws/requirements_hpc.txt
+# 1. Upgrade gdexws and every dependency (eager, so the rda-python-* packages move to their latest too)
+#   /glade/u/home/gdexdata/gdexwsenv/bin/python -m pip install --upgrade --upgrade-strategy eager -r https://raw.githubusercontent.com/NCAR/gdex-web-services/main/gdexws/requirements_hpc.txt
 #
 # 2. Rebuild the setuid wrappers (no sudo needed again)
 #   /glade/u/home/gdexdata/gdexwsenv/bin/pywrapper-install -u       # recompile pywrapper and reinstall all pgstart_USER binaries
@@ -37,10 +44,8 @@
 #
 
 
-gdexws>=0.1.1
-rda-python-miscs>=3.0.11
-rda-python-dsarch>=3.0.17
-rda-python-common>=3.0.28
+# The rda-python-* packages come from the "hpc" extra in gdexws/pyproject.toml.
+gdexws[hpc]>=0.1.1
 
 
 
