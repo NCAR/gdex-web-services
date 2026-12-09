@@ -408,7 +408,7 @@ def _set_group_webfiles(exe, dataset_id, group_key, group_index, webfiles, gathe
         Whether dsarch succeeded.
     """
     # dsarch wants the input file name to start with the dataset ID. The file goes in
-    # DSARCH_INPUT_DIR with a unique name and is deleted once dsarch is done.
+    # DSARCH_INPUTFILE_DIR with a unique name and is deleted once dsarch is done.
     try:
         with tempfile.NamedTemporaryFile(
                 "w", prefix=f"{dataset_id}.", suffix=".sw_list.txt", dir=DSARCH_INPUTFILE_DIR,

@@ -24,10 +24,10 @@ def log():
 
 @pytest.fixture(autouse=True)
 def inputdir(tmp_path):
-    """dsarch input files go to a temporary folder instead of DSARCH_INPUT_DIR."""
+    """dsarch input files go to a temporary folder instead of DSARCH_INPUTFILE_DIR."""
     folder = tmp_path / "dsarch_inputfiles"
     folder.mkdir()
-    with patch.object(da, "DSARCH_INPUT_DIR", folder):
+    with patch.object(da, "DSARCH_INPUTFILE_DIR", folder):
         yield folder
 
 
