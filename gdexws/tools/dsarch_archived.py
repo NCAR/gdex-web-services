@@ -5,7 +5,10 @@ archive, with the same ``--storage`` (and ``--bucket``) given to both. What to
 register comes from the same group settings JSON made by ``gdexws create-group``.
 The steps are:
 
-1. Set the dataset level properties (``dsarch -sd``): backup flag, data access and
+1. Check whether the dataset is already in dsarch (``dsarch -gd``): a new dataset
+   (dsarch aborts with ``... not exists in RDADB!``, exit 1) is logged as created; an
+   existing one gets a warning to make sure the archived data belongs to it.
+   Then set the dataset level properties (``dsarch -sd``): backup flag, data access and
    location.
 2. For each group, create its group index (``dsarch -sg``) unless it already exists
    (``dsarch -gg``). Parent groups must come before their children in the JSON, as
@@ -133,6 +136,47 @@ def _run_dsarch(exe: str, args: List[str], dry_run: bool, debug: bool) -> Tuple[
             error = f"exit code {result.returncode}"
         return False, error
     return True, result.stdout.strip()
+
+
+def _check_dataset_exists(exe: str, dataset_id: str, dry_run: bool, debug: bool) -> bool:
+    """Whether the dataset is already in dsarch (RDADB), asked with ``dsarch -gd``.
+
+    For a new dataset dsarch aborts with exit code 1 and a message such as
+    ``d640105 not exists in RDADB!``; that is the safe case. Exit code 0 means
+    the dataset is already there.
+
+    Returns
+    -------
+    bool
+        True if the dataset already exists, False if it does not (or in a dry run).
+
+    Raises
+    ------
+    DsarchArchivedError
+        If dsarch fails in any other way, so it is unknown whether the dataset exists.
+    """
+    command = [exe, "-gd", "-ds", dataset_id]
+    if dry_run:
+        service_log(COMMAND_NAME, "INFO", "Dry run: would run command " + shlex.join(command))
+        return False
+    if debug:
+        service_log(COMMAND_NAME, "DEBUG", "Running command " + shlex.join(command))
+
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, check=False)
+    except OSError as exc:
+        raise DsarchArchivedError(f"Could not check dataset {dataset_id} in dsarch: {exc}") from exc
+
+    if result.returncode == 0:
+        return True
+
+    # dsarch may print the ABORTS message to either stream
+    output = (result.stdout + "\n" + result.stderr).strip()
+    if result.returncode == 1 and "not exists in RDADB" in output:
+        return False
+    if not output:
+        output = f"exit code {result.returncode}"
+    raise DsarchArchivedError(f"Could not check whether dataset {dataset_id} exists in dsarch: {output}")
 
 
 def _set_dataset(exe, dataset_id, backup_flag, data_access, location, dry_run, debug) -> None:
@@ -416,7 +460,8 @@ def dsarch_archived(
 ) -> List[str]:
     """Register the groups in ``group_json`` and their archived files in dsarch.
 
-    - The dataset is set first (``dsarch -sd``); if that fails nothing else runs.
+    - The dataset is checked first (``dsarch -gd``): a warning is logged if it already
+      exists. It is then set (``dsarch -sd``); if either fails nothing else runs.
     - Every group's index is created if missing, including groups without a
       ``file_pattern`` (they are usually parents of other groups).
     - Groups with a ``file_pattern`` have their files under
@@ -513,7 +558,17 @@ def dsarch_archived(
         if exe is None:
             raise DsarchArchivedError("Required tool 'dsarch' was not found on PATH")
 
+    # safety check: is the dataset already in dsarch before -sd touches it?
+    dataset_exists = _check_dataset_exists(exe, dataset_id, dry_run, debug)
+    if dataset_exists:
+        service_log(COMMAND_NAME, "WARNING",
+                    f"Dataset {dataset_id} already exists in dsarch; make sure the archived data "
+                    f"belongs to {dataset_id}", dataset_id=dataset_id)
+
+    # dataset level settings
     _set_dataset(exe, dataset_id, backup_flag, data_access, STORAGE_LOCATIONS[storage], dry_run, debug)
+    if not dataset_exists:
+        service_log(COMMAND_NAME, "INFO", f"Dataset {dataset_id} created in dsarch", dataset_id=dataset_id)
 
     registered: List[str] = []
     failed: List[str] = []

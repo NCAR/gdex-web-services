@@ -53,11 +53,13 @@ def archive(tmp_path):
 class FakeDsarch:
     """Stands in for subprocess.run: records dsarch argument lists and input files."""
 
-    def __init__(self, existing_groups=(), fail_on=None):
+    def __init__(self, existing_groups=(), fail_on=None, dataset_exists=False, gd_result=None):
         self.commands = []
         self.inputfiles = []
         self.existing_groups = existing_groups
         self.fail_on = fail_on
+        self.dataset_exists = dataset_exists
+        self.gd_result = gd_result  # (returncode, stdout, stderr) to override -gd
 
     def __call__(self, command, **kwargs):
         # command is ["/bin/dsarch", <dsarch args>...], run without a shell;
@@ -68,6 +70,14 @@ class FakeDsarch:
         self.commands.append(args)
         if "-if" in args:
             self.inputfiles.append(Path(args[args.index("-if") + 1]).read_text().splitlines())
+        if "-gd" in args:
+            if self.gd_result is not None:
+                return subprocess.CompletedProcess(command, *self.gd_result)
+            if self.dataset_exists:
+                return subprocess.CompletedProcess(command, 0, "", "")
+            dsid = args[args.index("-ds") + 1]
+            message = f"ABORTS host dsarch -gd -ds {dsid}\n{dsid} not exists in RDADB!; Exit 1"
+            return subprocess.CompletedProcess(command, 1, "", message)
         if "-gg" in args:
             group_index = args[args.index("-gi") + 1]
             if group_index in self.existing_groups:
@@ -120,7 +130,7 @@ class TestRegister:
     def test_sets_dataset_groups_and_webfiles(self, archive, tmp_path, dsarch):
         registered = dsarch_archived(_json(tmp_path), DSID, "glade", NC4)
         assert registered == ["runA/diag.1.nc", "runA/diag.2.nc", "runB/diag.1.nc"]
-        assert dsarch.commands[0] == ["dsarch", "-sd", "-ds", DSID, "-bf", "D", "-da", "B", "-lc", "G"]
+        assert dsarch.commands[1] == ["dsarch", "-sd", "-ds", DSID, "-bf", "D", "-da", "B", "-lc", "G"]
         assert dsarch.with_flag("-sg")[0] == [
             "dsarch", DSID, "-sg", "-gi", "1", "-pi", "0", "-gn", "runA_gidx_1",
             "-ti", "Group 1 - runA", "-sp", "runA", "-wp", "runA"]
@@ -188,7 +198,7 @@ class TestRegister:
     def test_options(self, archive, tmp_path, dsarch):
         dsarch_archived(_json(tmp_path), DSID, "glade", ["netcdf3"], backup_flag="B", data_access="C",
                         gatherxml=False)
-        assert dsarch.commands[0] == ["dsarch", "-sd", "-ds", DSID, "-bf", "B", "-da", "C", "-lc", "G"]
+        assert dsarch.commands[1] == ["dsarch", "-sd", "-ds", DSID, "-bf", "B", "-da", "C", "-lc", "G"]
         sw = dsarch.with_flag("-sw")[0]
         assert "-gx" not in sw
         assert dsarch.inputfiles[0][2] == "runA/diag.1.nc<:>1<:>cfnetcdf<:>"
@@ -238,6 +248,32 @@ class TestRegister:
         which.assert_not_called()
         assert len(registered) == 3
 
+    def test_new_dataset_checked_and_logged_created(self, archive, tmp_path, dsarch, log):
+        dsarch_archived(_json(tmp_path), DSID, "glade", NC4)
+        assert dsarch.commands[0] == ["dsarch", "-gd", "-ds", DSID]
+        messages = []
+        for call in log.call_args_list:
+            messages.append(call.args[2])
+        assert f"Dataset {DSID} created in dsarch" in messages
+        for message in messages:
+            assert "already exists in dsarch" not in message
+
+    def test_existing_dataset_warns(self, archive, tmp_path, log):
+        fake = FakeDsarch(dataset_exists=True)
+        with patch.object(da.subprocess, "run", side_effect=fake):
+            dsarch_archived(_json(tmp_path), DSID, "glade", NC4)
+        warnings = []
+        created = []
+        for call in log.call_args_list:
+            if call.args[1] == "WARNING" and "already exists in dsarch" in call.args[2]:
+                warnings.append(call)
+            if "created in dsarch" in call.args[2]:
+                created.append(call)
+        assert len(warnings) == 1
+        assert f"belongs to {DSID}" in warnings[0].args[2]
+        assert created == []
+        assert len(fake.with_flag("-sw")) == 2  # still proceeds
+
     def test_title_with_spaces_is_one_argument(self, archive, tmp_path, dsarch):
         dsarch_archived(_json(tmp_path), DSID, "glade", NC4)
         create = dsarch.with_flag("-sg")[0]
@@ -250,7 +286,14 @@ class TestFailures:
         with patch.object(da.subprocess, "run", side_effect=fake):
             with pytest.raises(DsarchArchivedError, match="metadata manager"):
                 dsarch_archived(_json(tmp_path), DSID, "glade", NC4)
-        assert len(fake.commands) == 1
+        assert len(fake.commands) == 2  # -gd, -sd
+
+    def test_dataset_check_unknown_failure_stops(self, archive, tmp_path):
+        fake = FakeDsarch(gd_result=(2, "", "cannot connect to RDADB"))
+        with patch.object(da.subprocess, "run", side_effect=fake):
+            with pytest.raises(DsarchArchivedError, match="cannot connect"):
+                dsarch_archived(_json(tmp_path), DSID, "glade", NC4)
+        assert fake.commands == [["dsarch", "-gd", "-ds", DSID]]
 
     def test_one_group_fails_others_continue(self, archive, tmp_path):
         fake = FakeDsarch(fail_on="-gi 1 ")
@@ -386,7 +429,7 @@ class TestObjectStorage:
             assert bucket == "my-bucket"
         # runB/* also matches the csv file and the zarr folder, which are other formats
         assert registered == ["runA/diag.1.nc", "runA/diag.2.nc", "runB/diag.1.nc"]
-        assert dsarch.commands[0] == ["dsarch", "-sd", "-ds", DSID, "-bf", "D", "-da", "B", "-lc", "O"]
+        assert dsarch.commands[1] == ["dsarch", "-sd", "-ds", DSID, "-bf", "D", "-da", "B", "-lc", "O"]
         assert dsarch.inputfiles[0][2:] == ["runA/diag.1.nc<:>1<:>hdf5nc4<:>",
                                             "runA/diag.2.nc<:>1<:>hdf5nc4<:>"]
 
