@@ -111,7 +111,6 @@ def create(
     new_group_json: Path = None,
     filename_wcard_list: list = None,
     one_group: bool = False,
-    logger: object = None,
     exclude_list: list = None
 ) -> dict:
     """
@@ -133,9 +132,6 @@ def create(
         adding subdirectory paths to the wildcard patterns also works if needed.
     one_group : bool, optional
         whether to treat the root directory as a single group, by default False
-    logger : object, optional
-        logger object for logging messages, by default None
-        set to logging.getLogger() to use the root logger in the main script.
     exclude_list : list, optional
         folder or file patterns to leave out, see ``is_excluded``, by default None.
         Excluded folders are not walked (so they never become groups) and excluded
@@ -328,9 +324,12 @@ def create(
         if files:
             # for file find under
             if parent_name is None:
-                log_error = f"Files found directly under scan root with no group assigned: {root}"
-                if logger:
-                    logger.error(log_error)
+                # skipped, but the run can still succeed, so a warning
+                service_log(
+                    command_name="auto-group-creation",
+                    level="WARNING",
+                    process_message=f"Files found directly under scan root with no group assigned: {root}"
+                )
                 continue
 
             # attach the file pattern to whichever group this directory belongs to
