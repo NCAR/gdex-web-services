@@ -58,6 +58,8 @@ source /glade/u/home/gdexdata/gdexwsenv/bin/activate.csh    # csh/tcsh
 
 These let specialists run tools such as `gdexcp` as `gdexdata`, so copied files get the right owner and permissions.
 
+**Important:** Run all of the following commands as `gdexdata`. Start a login shell as that user with `sudo -u gdexdata -i`, then run the commands below in that shell.
+
 ```bash
 pywrapper-install -c                              # compile pywrapper (owned by gdexdata, setuid, mode 4750)
 pywrapper-install --pgstart --username gdexdata   # create pgstart_gdexdata

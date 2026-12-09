@@ -3,6 +3,35 @@
 How to add a tool to the `gdexws` command line. For installing the developer version, see
 [README.md](README.md#developer-version-github).
 
+## Package layout
+
+| Path | What it holds |
+|---|---|
+| [cli.py](cli.py) | The `gdexws` entry point. Finds the tools and builds the argument parser. |
+| `tools/` | One module per single-purpose command (see the table below). |
+| `composers/` | Commands that run other commands. Today only `transform`. |
+| `utils/` | Shared helpers, not commands (see [Shared helpers](#shared-helpers)). |
+| `schemas/` | Shared data definitions. `file_format.py` lists the data formats `dsarch-archived` accepts. |
+| `pbs/transform.pbs` | Example PBS job that runs `gdexws transform` and writes the `.jsonl` log. |
+| [pyproject.toml](pyproject.toml) | Package metadata: dependencies, the `hpc` extra and the package list. |
+| `requirements_hpc.txt` | **Deprecated.** Install `gdexws[hpc]` instead. Kept only for reference. |
+
+Current commands:
+
+| Command | Module | What it does |
+|---|---|---|
+| `add-global-meta` | `tools/add_global_meta.py` | Add a global attribute to a netCDF file. |
+| `create-exchange-dir` | `tools/create_exchange_dir.py` | Create an exchange directory and give an HPC user access through ACLs (`setfacl`). |
+| `copy-files` | `tools/copy_files.py` | Copy files or directories into an existing exchange directory with `gdexcp`. |
+| `create-group` | `tools/create_group.py` | Scan a source directory and write the group settings JSON. |
+| `exchange-to-archive` | `tools/exchange_to_archive.py` | Copy the files in each group from the exchange area to the archive (GLADE or Boreas) with `gdexcp`. |
+| `dsarch-archived` | `tools/dsarch_archived.py` | Register the archived files and groups in dsarch. |
+| `transform` | `composers/transform.py` | Run the commands listed in a payload. |
+
+`create-group`, `exchange-to-archive` and `dsarch-archived` all read the same group settings
+JSON, so they are run in that order: `create-group` writes the JSON, `exchange-to-archive`
+copies the files, and `dsarch-archived` registers them.
+
 ## How tools are discovered
 
 `gdexws` has no list of tools to maintain. On every run, [cli.py](cli.py) scans the packages
@@ -109,10 +138,12 @@ def run(args):
 |---|---|
 | returns normally | `0` (success), even if you `return 1` |
 | calls `sys.exit(n)` | `n` |
-| raises an uncaught exception | `1`, with a Python traceback |
+| raises an uncaught exception | `1`. `cli.main()` logs it as one `ERROR` line through `service_log`, with the full traceback in a `traceback` key |
 
 To report failure, **call `sys.exit(1)`**. `transform` and PBS jobs rely on the exit code to
-detect failures.
+detect failures. Catch the errors you expect (your own `MyToolError`), log a clear message and
+exit with 1. Leave the unexpected ones to `cli.main()`. The traceback then goes to stdout and
+ends up in the PBS job's `.jsonl` instead of being lost on stderr.
 
 ## Template
 
@@ -193,12 +224,55 @@ service_log(COMMAND_NAME, "INFO", "Processed file", file_path=path, n_vars=12)
   int, float, bool, None, lists, dicts); convert paths with `str()`.
 - Log `DEBUG` messages only when `args.debug` is set.
 
-## File paths under the exchange area
+## Shared helpers
+
+Use these before writing your own:
+
+| Helper | Import from | Use |
+|---|---|---|
+| `service_log` | `gdexws.utils` | Structured logging (see [Logging](#logging)). |
+| `relpath_validate`, `PathValidationError` | `gdexws.utils.file_validation` | Keep user paths inside an allowed root (see below). |
+| `s3_client`, `object_exists` | `gdexws.utils` | Boreas object store client, using `gdexdata`'s `boreas` profile. |
+| `is_excluded`, `create` | `gdexws.utils.auto_group_creation` | Match paths against exclude patterns. Build group settings JSON. |
+| `load_payload`, `build_command`, `execute_command` | `gdexws.utils` | Used by `transform`. |
+| `get_file_formats`, `FORMATS`, `FILE_FORMATS` | `gdexws.schemas.file_format` | Known data formats and their extensions. To add a format, edit only `FORMATS`. |
+| `EXCHANGE_DIR` | `gdexws.tools.create_exchange_dir` | Exchange area root, `/glade/campaign/collections/gdex/data/exchange`. |
+| `DEFAULT_BUCKET` | `gdexws.tools.exchange_to_archive` | Default Boreas bucket, `gdex-data`. |
+
+Note that `gdexws.utils` imports `boto3` (through `utils/boreas.py`), so `boto3` is loaded on
+every `gdexws` run.
+
+### File paths under the exchange area
 
 Tools that take a path from a user or a payload should restrict it to the exchange area with
 `relpath_validate` from `gdexws.utils.file_validation`. It resolves the path relative to
 `/glade/campaign/collections/gdex/data/exchange/` and refuses anything that escapes it (such as
-`../../etc`).
+`../../etc`). It takes a list and returns a list, so take `[0]` for a single path.
+
+To allow other roots, pass `base_dir=` and try each allowed root in turn, as
+`_validate_target` in `copy_files.py` and `_confirm_source_root` in `exchange_to_archive.py`
+do. `relpath_validate` raises `PathValidationError` (a `ValueError`) and logs nothing. Catch
+it in `run` and log it like your other errors.
+
+### External programs
+
+Several tools run HPC programs instead of Python code:
+
+| Program | Used by | Comes from |
+|---|---|---|
+| `setfacl`, `getfacl` | `create-exchange-dir` | OS package `acl` |
+| `gdexcp` | `copy-files`, `exchange-to-archive` | `rda-python-*` packages (the `hpc` extra), run through the setuid `pywrapper` |
+| `dsarch` | `dsarch-archived` | Same as `gdexcp` |
+
+Follow the pattern these tools already use:
+
+- Find the program with `shutil.which()` inside the work function, not at import time. If it
+  is missing, raise your tool's error with a clear message.
+- Run it with `subprocess.run([...], capture_output=True, text=True, check=False)`, using an
+  argument list (never `shell=True`), and check `returncode` yourself.
+- Add a `--dry-run` option that logs the commands (with `shlex.join`) without running them.
+  With `--dry-run`, skip the `shutil.which()` check, so the tool can be tried on a machine
+  without the program.
 
 ## Making a tool usable from `transform` payloads
 
@@ -270,6 +344,7 @@ If your tool needs a package that isn't already a dependency, add it to `depende
 dependencies = [
     "netCDF4>=1.5.0",
     "httpx>=0.24.0",
+    "boto3>=1.43.47",
     "xarray>=2023.1",   # new
 ]
 ```
@@ -279,8 +354,33 @@ from PyPI. Dependencies are also imported every time `gdexws` runs (see
 [Rules](#rules-that-keep-the-whole-cli-working)), so prefer the standard library when it's
 enough.
 
+Packages that only work on the NCAR HPC go in the `hpc` extra instead:
+
+```toml
+[project.optional-dependencies]
+hpc = [
+    "rda-python-common>=3.0.28",
+    "rda-python-dsarch>=3.0.17",
+    "rda-python-miscs>=3.0.11",
+]
+```
+
+These install the `gdexcp`, `dsarch` and `pywrapper-install` programs. On the HPC, gdexws is
+installed with `pip install "gdexws[hpc]"` (see
+[README.md](README.md#hpc-setup-and-continuous-update)). Plain `pip install gdexws` and CI do
+**not** install the extra. Never import these packages at module level, and mock the programs
+in tests.
+
 External programs (like `setfacl`) can't be listed in `pyproject.toml`. Check for them with
-`shutil.which()` and fail with a clear error message, and mention them in the README.
+`shutil.which()` (see [External programs](#external-programs)), and mention them in the README.
+
+Don't add packages to `requirements_hpc.txt`. It is deprecated, and the publish workflow
+ignores changes to it.
+
+### Python version
+
+The HPC venv runs Python 3.11 and CI tests on 3.12. Write code that runs on 3.11. Existing
+tools already use `X | None` type hints, which need Python 3.10 or later.
 
 ## New folders and files
 
@@ -288,8 +388,12 @@ The installed package includes **only** the packages listed in [pyproject.toml](
 
 ```toml
 [tool.setuptools]
-packages = ["gdexws", "gdexws.tools", "gdexws.utils", "gdexws.composers"]
+packages = ["gdexws", "gdexws.tools", "gdexws.utils", "gdexws.composers", "gdexws.schemas"]
+package-dir = {"gdexws" = "."}
 ```
+
+`package-dir` maps the `gdexws/` folder itself to the `gdexws` package, because
+`pyproject.toml` lives inside that folder.
 
 - **A new tool in `tools/` or `composers/`:** nothing to change.
 - **A new package folder** (e.g. `gdexws/readers/`): add `__init__.py` to it **and** add
@@ -298,12 +402,15 @@ packages = ["gdexws", "gdexws.tools", "gdexws.utils", "gdexws.composers"]
 - **A new folder of tools** (a third place to scan): also add it to `TOOL_PACKAGES` in
   [cli.py](cli.py).
 - **Non-Python files** (templates, JSON, etc.) aren't included in the release. Avoid them or
-  ask a maintainer to set up `package-data`.
+  ask a maintainer to set up `package-data`. Small defaults can go in the code as constants
+  instead, as `DEFAULT_EXCLUDE` does in `create_group.py`. The same applies to
+  `pbs/transform.pbs`: it is in the repository, but not in the installed package.
 
 ## Testing
 
-Put tests in `tests/test_<tool>.py` at the repository root. Test the plain function directly,
-and test the command line through `cli.main()`:
+Put tests in `tests/gdexws_tests/test_<tool>.py`, starting from the repository root. (The
+other folders under `tests/` are for the API server in `app/`.) Test the plain function
+directly, and test the command line through `cli.main()`:
 
 ```python
 from unittest.mock import patch
@@ -323,16 +430,43 @@ def test_cli_runs_my_tool():
     fake.assert_called_once_with("x.nc", 1, debug=False)
 ```
 
-Run them:
+Tests run on a laptop or in GitHub CI, not on the HPC, so they must not need GLADE paths,
+Boreas, `gdexcp`, `dsarch` or `setfacl`:
+
+- Use `tmp_path` in place of the exchange or archive root, and pass it in through a parameter
+  (for example `create_exchange_dir(..., exchange_dir=...)`) or patch the module constant.
+- Mock external programs by patching `shutil.which` and `subprocess.run` in your module, or
+  test with `--dry-run`.
+- Mock `s3_client` instead of contacting Boreas.
+
+See `tests/gdexws_tests/test_create_exchange_dir.py` and `test_dsarch_archived.py` for
+examples.
+
+Run them from the repository root:
 
 ```bash
 pip install pytest
-pytest tests/test_my_tool.py -v
+pytest tests/gdexws_tests -v                      # all gdexws tests, as CI runs them
+pytest tests/gdexws_tests/test_my_tool.py -v      # just yours
 ```
 
-The GitHub workflows only run the test files they name. Add your test file to the `pytest`
-line in **both** `.github/workflows/test-gdexws.yaml` and
-`.github/workflows/publish-gdexws.yaml`, otherwise CI never runs it.
+CI runs the whole `tests/gdexws_tests` folder, so a new test file there is picked up without
+any workflow change:
+
+- `.github/workflows/test-gdexws.yaml` runs on every PR into `main` that touches `gdexws/` or
+  `tests/gdexws_tests/`. It installs `./gdexws` without the `hpc` extra.
+- `.github/workflows/publish-gdexws.yaml` runs the tests again after the merge, before it
+  publishes.
+
+## Releases
+
+Merging a PR into `main` that changes anything under `gdexws/` (except
+`requirements_hpc.txt`) publishes a new release to PyPI. The version is the next patch after
+the latest `vX.Y.Z` git tag, and the tag is pushed only after the upload succeeds. For a minor
+or major release, push a `vX.Y.0` tag by hand. Later merges continue from that tag.
+
+Changes to `DEVELOPER_GUIDE.md` or `README.md` also count, so a docs-only PR publishes a release
+too. The HPC venv picks up the new version at its daily 03:00 upgrade.
 
 ## Checklist before opening a PR
 
@@ -356,6 +490,8 @@ If any of these is missed, the tool, the whole `gdexws` command, or the PyPI rel
       anything else.
 - [ ] If it should work in payloads: was run once through `gdexws transform`.
 - [ ] If it takes paths from users or payloads: they're checked with `relpath_validate`.
+- [ ] External programs are found with `shutil.which()` inside the work function, and tests
+      mock them.
 
 ### Good to have
 
@@ -368,7 +504,10 @@ These keep the tool easy to use, maintain and debug.
       `sys.exit(1)`, and `DEBUG` messages only appear with `--debug`.
 - [ ] `COMMAND_NAME` matches the command name, so log entries match what the user typed.
 - [ ] `run` is thin, and the work is done in a plain function that tests can call directly.
-- [ ] Tests added and listed in both workflow files.
+- [ ] Tests added in `tests/gdexws_tests/`, and `pytest tests/gdexws_tests` passes.
+- [ ] Tools that run external programs have a `--dry-run` option.
 - [ ] README's **CLI Commands** section has an entry for the tool.
+- [ ] This guide's [command table](#package-layout) lists the tool.
 
-Merging a PR that changes `gdexws/` into `main` publishes a new release to PyPI automatically.
+Merging a PR into `main` that changes `gdexws/` publishes a new release to PyPI automatically
+(see [Releases](#releases)).
