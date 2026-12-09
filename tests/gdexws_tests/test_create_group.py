@@ -7,6 +7,7 @@ import pytest
 from gdexws import cli
 from gdexws.tools import create_group as cg
 from gdexws.tools.create_group import CreateGroupError, create_group
+from gdexws.utils import auto_group_creation as agc
 from gdexws.utils.auto_group_creation import is_excluded
 
 
@@ -14,6 +15,13 @@ from gdexws.utils.auto_group_creation import is_excluded
 def log():
     """Capture service_log calls instead of writing the jsonl log."""
     with patch.object(cg, "service_log") as mock:
+        yield mock
+
+
+@pytest.fixture(autouse=True)
+def agc_log():
+    """Capture the service_log calls made inside auto_group_creation.create()."""
+    with patch.object(agc, "service_log") as mock:
         yield mock
 
 
@@ -72,13 +80,16 @@ class TestFreshRun:
         assert set(groups) == {"runA", "runB"}
         assert groups["runA"]["file_pattern"] == ["runA/out/*"]
 
-    def test_files_under_root_are_skipped_with_warning(self, source, tmp_path, log):
+    def test_files_under_root_are_skipped_with_warning(self, source, tmp_path, agc_log):
         (source / "stray.nc").touch()
         groups = create_group(source, tmp_path / "groups.json")
         assert set(groups) == {"runA", "runB"}
-        warnings = [c for c in log.call_args_list if c.args[1] == "WARNING"]
+        warnings = []
+        for call in agc_log.call_args_list:
+            if call.kwargs["level"] == "WARNING":
+                warnings.append(call)
         assert len(warnings) == 1
-        assert "directly under scan root" in warnings[0].args[2]
+        assert "directly under scan root" in warnings[0].kwargs["process_message"]
 
     def test_existing_output_is_overwritten_without_existing_json(self, source, tmp_path):
         out = tmp_path / "groups.json"

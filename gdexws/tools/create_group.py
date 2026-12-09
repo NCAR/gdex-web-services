@@ -25,14 +25,6 @@ class CreateGroupError(Exception):
     """Raised when the group settings cannot be generated or saved."""
 
 
-class _ServiceLogger:
-    """Adapter so ``create()``'s ``logger.error(...)`` calls go to the jsonl log."""
-
-    def error(self, message: str) -> None:
-        # create() logs and skips these files, so the run can still succeed.
-        service_log(COMMAND_NAME, "WARNING", message)
-
-
 def create_group(source: Path, output: Path, existing: Path | None = None, include=None,
                  exclude=None, one_group: bool = False, debug: bool = False) -> dict:
     """Scan ``source`` and save its group settings to ``output``.
@@ -101,7 +93,6 @@ def create_group(source: Path, output: Path, existing: Path | None = None, inclu
             new_group_json=output,
             filename_wcard_list=include,
             one_group=one_group,
-            logger=_ServiceLogger(),
             exclude_list=exclude_list,
         )
     except ValueError as exc:  # e.g. --one-group with several subdirectories

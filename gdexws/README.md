@@ -34,7 +34,7 @@ The version is derived from the repository's git tags, so install from a git clo
 
 ## HPC setup and continuous update
 
-The HPC environment that PBS jobs use lives at `/glade/u/home/gdexdata/gdexwsenv`. The packages it needs are listed in [requirements_hpc.txt](requirements_hpc.txt).
+The HPC environment that PBS jobs use lives at `/glade/u/home/gdexdata/gdexwsenv`. It installs `gdexws[hpc]`: the `hpc` extra in [pyproject.toml](pyproject.toml) adds the `rda-python-*` packages that provide `gdexcp`, `dsarch` and `pywrapper-install`. ([requirements_hpc.txt](requirements_hpc.txt) is deprecated.)
 
 - **Python:** 3.11 from `ncarenv/25.10` (`/glade/u/apps/casper/25.10/opt/view/bin/python3`).
 - **User:** run every command below as `gdexdata` (`sudo -iu gdexdata`).
@@ -51,12 +51,14 @@ source /glade/u/home/gdexdata/gdexwsenv/bin/activate.csh    # csh/tcsh
 ### 2. Install the packages
 
 ```bash
-/glade/u/home/gdexdata/gdexwsenv/bin/python -m pip install -r https://raw.githubusercontent.com/NCAR/gdex-web-services/main/gdexws/requirements_hpc.txt
+/glade/u/home/gdexdata/gdexwsenv/bin/python -m pip install "gdexws[hpc]>=0.1.1"
 ```
 
 ### 3. Install the setuid wrappers
 
 These let specialists run tools such as `gdexcp` as `gdexdata`, so copied files get the right owner and permissions.
+
+**Important:** Run all of the following commands as `gdexdata`. Start a login shell as that user with `sudo -u gdexdata -i`, then run the commands below in that shell.
 
 ```bash
 pywrapper-install -c                              # compile pywrapper (owned by gdexdata, setuid, mode 4750)
@@ -79,8 +81,8 @@ Check `/glade/u/home/gdexdata/gdexwsenv-upgrade.log` for the result of each run.
 When the other packages (`rda-python-*`) need upgrading, run as `gdexdata` (`sudo -iu gdexdata`):
 
 ```bash
-# 1. Upgrade every package to the versions required in requirements_hpc.txt
-/glade/u/home/gdexdata/gdexwsenv/bin/python -m pip install --upgrade -r https://raw.githubusercontent.com/NCAR/gdex-web-services/main/gdexws/requirements_hpc.txt
+# 1. Upgrade gdexws and every dependency (eager, so the rda-python-* packages move to their latest too)
+/glade/u/home/gdexdata/gdexwsenv/bin/python -m pip install --upgrade --upgrade-strategy eager "gdexws[hpc]>=0.1.1"
 
 # 2. Rebuild the setuid wrappers (no sudo needed again)
 /glade/u/home/gdexdata/gdexwsenv/bin/pywrapper-install -u       # recompile pywrapper and reinstall all pgstart_USER binaries

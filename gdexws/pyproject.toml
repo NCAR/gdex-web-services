@@ -23,6 +23,15 @@ dependencies = [
     "boto3>=1.43.47"
 ]
 
+[project.optional-dependencies]
+# HPC only: the setuid tools (gdexcp, dsarch, pywrapper-install) that
+# exchange-to-archive and dsarch-archived run. Install with "gdexws[hpc]".
+hpc = [
+    "rda-python-common>=3.0.28",
+    "rda-python-dsarch>=3.0.17",
+    "rda-python-miscs>=3.0.11",
+]
+
 [project.scripts]
 gdexws = "gdexws.cli:main"
 
@@ -30,7 +39,7 @@ gdexws = "gdexws.cli:main"
 Homepage = "https://github.com/NCAR/gdex-web-services"
 
 [tool.setuptools]
-packages = ["gdexws", "gdexws.tools", "gdexws.utils", "gdexws.composers"]
+packages = ["gdexws", "gdexws.tools", "gdexws.utils", "gdexws.composers", "gdexws.schemas"]
 package-dir = {"gdexws" = "."}
 
 [tool.setuptools_scm]
