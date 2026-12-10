@@ -5,9 +5,10 @@ archive, with the same ``--storage`` (and ``--bucket``) given to both. What to
 register comes from the same group settings JSON made by ``gdexws create-group``.
 The steps are:
 
-1. Check whether the dataset is already in dsarch (``dsarch -gd``): a new dataset
-   (dsarch aborts with ``... not exists in RDADB!``, exit 1) is logged as created; an
-   existing one gets a warning to make sure the archived data belongs to it.
+1. Check that the dataset is already in dsarch (``dsarch -gd``, also in a dry run): a
+   missing dataset (dsarch aborts with ``... not exists in RDADB!``, exit 1) stops the
+   run, since it must first be created from the metadata manager; an existing one gets
+   a warning to make sure the archived data belongs to it.
    Then set the dataset level properties (``dsarch -sd``): backup flag, data access and
    location.
 2. For each group, create its group index (``dsarch -sg``) unless it already exists
@@ -138,17 +139,17 @@ def _run_dsarch(exe: str, args: List[str], dry_run: bool, debug: bool) -> Tuple[
     return True, result.stdout.strip()
 
 
-def _check_dataset_exists(exe: str, dataset_id: str, dry_run: bool, debug: bool) -> bool:
+def _check_dataset_exists(exe: str, dataset_id: str, debug: bool) -> bool:
     """Whether the dataset is already in dsarch (RDADB), asked with ``dsarch -gd``.
 
-    For a new dataset dsarch aborts with exit code 1 and a message such as
-    ``d640105 not exists in RDADB!``; that is the safe case. Exit code 0 means
-    the dataset is already there.
+    ``-gd`` only reads, so it runs in a dry run too. For a missing dataset dsarch
+    aborts with exit code 1 and a message such as ``d640105 not exists in RDADB!``.
+    Exit code 0 means the dataset is there.
 
     Returns
     -------
     bool
-        True if the dataset already exists, False if it does not (or in a dry run).
+        True if the dataset exists, False if it does not.
 
     Raises
     ------
@@ -156,9 +157,6 @@ def _check_dataset_exists(exe: str, dataset_id: str, dry_run: bool, debug: bool)
         If dsarch fails in any other way, so it is unknown whether the dataset exists.
     """
     command = [exe, "-gd", "-ds", dataset_id]
-    if dry_run:
-        service_log(COMMAND_NAME, "INFO", "Dry run: would run command " + shlex.join(command))
-        return False
     if debug:
         service_log(COMMAND_NAME, "DEBUG", "Running command " + shlex.join(command))
 
@@ -408,7 +406,8 @@ def _set_group_webfiles(exe, dataset_id, group_key, group_index, webfiles, gathe
         Whether dsarch succeeded.
     """
     # dsarch wants the input file name to start with the dataset ID. The file goes in
-    # DSARCH_INPUTFILE_DIR with a unique name and is deleted once dsarch is done.
+    # DSARCH_INPUTFILE_DIR with a unique name. It is deleted once dsarch succeeds, and
+    # kept (its path logged) if dsarch fails, so the failed input can be checked.
     try:
         with tempfile.NamedTemporaryFile(
                 "w", prefix=f"{dataset_id}.", suffix=".sw_list.txt", dir=DSARCH_INPUTFILE_DIR,
@@ -428,6 +427,7 @@ def _set_group_webfiles(exe, dataset_id, group_key, group_index, webfiles, gathe
         args.extend(["-gx", "-rs"])
     args.extend(["-if", listing.name, "-wt", "D"])
 
+    ok = False
     try:
         # dsarch runs as gdexdata through the setuid wrapper, so the file must be
         # readable by it (NamedTemporaryFile makes it 0600), as in exchange-to-archive.
@@ -437,11 +437,13 @@ def _set_group_webfiles(exe, dataset_id, group_key, group_index, webfiles, gathe
                         group=group_key)
         ok, output = _run_dsarch(exe, args, dry_run, debug)
     finally:
-        os.unlink(listing.name)
+        # also reached if something above raises: the file is then kept as well
+        if ok:
+            os.unlink(listing.name)
 
     if not ok:
-        service_log(COMMAND_NAME, "ERROR", "dsarch -sw failed", group=group_key,
-                    files=len(webfiles), error=output)
+        service_log(COMMAND_NAME, "ERROR", "dsarch -sw failed; input file kept for debugging",
+                    group=group_key, files=len(webfiles), inputfile=listing.name, error=output)
         return False
     return True
 
@@ -460,8 +462,9 @@ def dsarch_archived(
 ) -> List[str]:
     """Register the groups in ``group_json`` and their archived files in dsarch.
 
-    - The dataset is checked first (``dsarch -gd``): a warning is logged if it already
-      exists. It is then set (``dsarch -sd``); if either fails nothing else runs.
+    - The dataset is checked first (``dsarch -gd``, also in a dry run): the run stops
+      if it is not in dsarch, and a warning is logged if it is. It is then set
+      (``dsarch -sd``); if either fails nothing else runs.
     - Every group's index is created if missing, including groups without a
       ``file_pattern`` (they are usually parents of other groups).
     - Groups with a ``file_pattern`` have their files under
@@ -495,7 +498,8 @@ def dsarch_archived(
     gatherxml : bool
         Gather the XML metadata (``-gx -rs``). Default: True.
     dry_run : bool
-        Log the dsarch commands without running them.
+        Log the dsarch commands that would change dsarch without running them. The
+        read-only dataset check (``dsarch -gd``) still runs, so dsarch must be on PATH.
     debug : bool
         Emit DEBUG log lines.
 
@@ -507,15 +511,16 @@ def dsarch_archived(
     Raises
     ------
     DsarchArchivedError
-        If the dataset ID, options or JSON are invalid, the dataset cannot be set,
-        any group fails, or no file was found.
+        If the dataset ID, options or JSON are invalid, the dataset is not in dsarch
+        (also in a dry run), the dataset cannot be set, any group fails, or no file
+        was found.
 
     Examples
     --------
     $ gdexws dsarch-archived --group-json group_settings.json --dataset-id d430681 --storage glade \\
           --data-format netcdf4
     $ gdexws dsarch-archived -g group_settings.json -i d430681 --storage object --bucket gdex-data \\
-          -f netcdf4 csv --backup-flag B --dry-run
+          --data-format netcdf4 csv --backup-flag B --dry-run
     """
     if not _DATASET_ID_RE.match(dataset_id):
         raise DsarchArchivedError(f"Dataset ID must look like d123456: {dataset_id}")
@@ -551,24 +556,25 @@ def dsarch_archived(
         if not entries:
             raise DsarchArchivedError(f"No objects under {bucket}/{dataset_id}/")
 
-    # check if the dsarch executable is available on PATH (gdexws[hpc] installs it)
-    exe = "dsarch"
-    if not dry_run:
-        exe = shutil.which("dsarch")
-        if exe is None:
-            raise DsarchArchivedError("Required tool 'dsarch' was not found on PATH")
+    # check if the dsarch executable is available on PATH (gdexws[hpc] installs it);
+    # needed in a dry run too, for the read-only dataset check below
+    exe = shutil.which("dsarch")
+    if exe is None:
+        raise DsarchArchivedError("Required tool 'dsarch' was not found on PATH")
 
-    # safety check: is the dataset already in dsarch before -sd touches it?
-    dataset_exists = _check_dataset_exists(exe, dataset_id, dry_run, debug)
+    # safety check: the dataset must already be in dsarch before -sd touches it
+    # (read only, so it also runs in a dry run)
+    dataset_exists = _check_dataset_exists(exe, dataset_id, debug)
     if dataset_exists:
         service_log(COMMAND_NAME, "WARNING",
                     f"Dataset {dataset_id} already exists in dsarch; make sure the archived data "
                     f"belongs to {dataset_id}", dataset_id=dataset_id)
+    else:
+        # error out if the dataset does not exist
+        raise DsarchArchivedError(f"Dataset {dataset_id} does not exist. Need dataset ID creation from Metadata manager first")
 
     # dataset level settings
     _set_dataset(exe, dataset_id, backup_flag, data_access, STORAGE_LOCATIONS[storage], dry_run, debug)
-    if not dataset_exists:
-        service_log(COMMAND_NAME, "INFO", f"Dataset {dataset_id} created in dsarch", dataset_id=dataset_id)
 
     registered: List[str] = []
     failed: List[str] = []
@@ -640,13 +646,14 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         if file_format.is_directory:
             extensions = extensions + " folders"
         looks_for.append(f"{file_format.name}: {extensions}")
-    parser.add_argument("-f", "--data-format", required=True, nargs="+", type=str.lower,
+    parser.add_argument("--data-format", required=True, nargs="+", type=str.lower,
                         choices=sorted(FILE_FORMATS), metavar="FORMAT",
                         help="Data format(s) of the files to register; each looks for its own "
                              "extensions (" + ", ".join(looks_for) + ")")
     parser.add_argument("--no-gatherxml", action="store_true",
                         help="Do not gather the XML metadata (-gx -rs)")
-    parser.add_argument("--dry-run", action="store_true", help="Log the dsarch commands without running them")
+    parser.add_argument("--dry-run", action="store_true", help="Log the dsarch commands without running them "
+                             "(the read-only dataset check still runs; dsarch must be on PATH)")
 
 
 def run(args: argparse.Namespace) -> None:

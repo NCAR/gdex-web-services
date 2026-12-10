@@ -40,7 +40,7 @@ ALLOWED_SOURCE_ROOTS = (Path(EXCHANGE_DIR),)
 GLADE_DIR = Path("/gdex/data/")
 ALLOWED_TARGET_ROOTS = (GLADE_DIR,)
 
-# Where the gdexcp -i file lists are written (and deleted once gdexcp is done):
+# Where the gdexcp -i file lists are written (deleted once gdexcp succeeds, kept if it fails):
 # a fixed folder that gdexdata, which gdexcp runs as, can read whoever runs the tool.
 GDEXCP_INPUTFILE_DIR = Path("/gdex/data/exchange/Web-services/gdexcp_inputfiles")
 
@@ -232,8 +232,8 @@ def _copy_group(exe, group_key, files, target_args, target, dataset_id, dry_run,
     tuple of (list of str, list of pathlib.Path)
         Copied destinations, and source files that failed.
     """
-    # The list goes in GDEXCP_INPUTFILE_DIR with a unique name and is deleted once
-    # gdexcp is done.
+    # The list goes in GDEXCP_INPUTFILE_DIR with a unique name. It is deleted once gdexcp
+    # succeeds, and kept (its path logged) if gdexcp fails, so the failed input can be checked.
     try:
         with tempfile.NamedTemporaryFile(
                 "w", prefix=f"{dataset_id}-", suffix=".inputfile.txt", dir=GDEXCP_INPUTFILE_DIR,
@@ -246,6 +246,7 @@ def _copy_group(exe, group_key, files, target_args, target, dataset_id, dry_run,
         # return copied, failed list
         return [], list(files)
 
+    succeeded = False
     try:
         # gdexcp runs as gdexdata through the setuid wrapper, so the file must be
         # readable by it (NamedTemporaryFile makes it 0600), as in dsarch-archived.
@@ -254,12 +255,16 @@ def _copy_group(exe, group_key, files, target_args, target, dataset_id, dry_run,
             service_log(COMMAND_NAME, "INFO", f"Dry run: {len(files)} file(s) in the -i list for gdexcp",
                         group=group_key, target=target)
         error = _gdexcp([exe, "-i", listing.name, *target_args], dry_run, debug)
+        succeeded = error is None
     finally:
-        os.unlink(listing.name)
+        # also reached if something above raises: the file is then kept as well
+        if succeeded:
+            os.unlink(listing.name)
 
     if error:
-        service_log(COMMAND_NAME, "ERROR", "gdexcp failed", group=group_key, target=target,
-                    files=len(files), error=error)
+        service_log(COMMAND_NAME, "ERROR", "gdexcp failed; input file kept for debugging",
+                    group=group_key, target=target, files=len(files), inputfile=listing.name,
+                    error=error)
         # return copied, failed list
         return [], list(files)
 

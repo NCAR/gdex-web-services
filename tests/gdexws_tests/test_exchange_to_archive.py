@@ -224,6 +224,24 @@ class TestSkipsAndFailures:
                 exchange_to_archive(_setup(exchange, tmp_path), DSID, "glade")
         assert len(fake.commands) == 2  # runB was still attempted
 
+    def test_failed_group_keeps_its_input_file(self, roots, tmp_path, inputdir, log):
+        """runA's gdexcp fails: its list is kept (path logged), runB's is deleted."""
+        exchange, _ = roots
+        fake = FakeGdexcp(fail_on=f"{DSID}/runA/")
+        with patch.object(eta.shutil, "which", return_value="/bin/gdexcp"), \
+                patch.object(eta.subprocess, "run", side_effect=fake):
+            with pytest.raises(ExchangeToArchiveError):
+                exchange_to_archive(_setup(exchange, tmp_path), DSID, "glade")
+        kept = list(inputdir.iterdir())
+        assert len(kept) == 1
+        assert kept[0].read_text().split() == fake.lists[str(roots[1] / DSID / "runA") + "/"]
+        errors = []
+        for call in log.call_args_list:
+            if call.args[1] == "ERROR" and "inputfile" in call.kwargs:
+                errors.append(call)
+        assert len(errors) == 1
+        assert errors[0].kwargs["inputfile"] == str(kept[0])
+
     def test_nothing_matched_fails(self, roots, tmp_path, gdexcp):
         exchange, _ = roots
         groups = {"runA": {"web_path": "runA", "file_pattern": ["runA/*.zarr"],

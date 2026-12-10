@@ -53,7 +53,7 @@ def archive(tmp_path):
 class FakeDsarch:
     """Stands in for subprocess.run: records dsarch argument lists and input files."""
 
-    def __init__(self, existing_groups=(), fail_on=None, dataset_exists=False, gd_result=None):
+    def __init__(self, existing_groups=(), fail_on=None, dataset_exists=True, gd_result=None):
         self.commands = []
         self.inputfiles = []
         self.existing_groups = existing_groups
@@ -241,37 +241,45 @@ class TestRegister:
         registered = dsarch_archived(_json(tmp_path, {"runA": _group(1, "runA", ["runA/*.nc"])}), DSID, "glade", NC4)
         assert "runA/link.nc" not in registered
 
-    def test_dry_run_runs_nothing(self, archive, tmp_path, which):
-        with patch.object(da.subprocess, "run") as run:
-            registered = dsarch_archived(_json(tmp_path), DSID, "glade", NC4, dry_run=True)
-        run.assert_not_called()
-        which.assert_not_called()
+    def test_dry_run_only_checks_dataset(self, archive, tmp_path, dsarch):
+        """A dry run runs the read-only dsarch -gd and nothing else."""
+        registered = dsarch_archived(_json(tmp_path), DSID, "glade", NC4, dry_run=True)
+        assert dsarch.commands == [["dsarch", "-gd", "-ds", DSID]]
         assert len(registered) == 3
 
-    def test_new_dataset_checked_and_logged_created(self, archive, tmp_path, dsarch, log):
-        dsarch_archived(_json(tmp_path), DSID, "glade", NC4)
-        assert dsarch.commands[0] == ["dsarch", "-gd", "-ds", DSID]
-        messages = []
-        for call in log.call_args_list:
-            messages.append(call.args[2])
-        assert f"Dataset {DSID} created in dsarch" in messages
-        for message in messages:
-            assert "already exists in dsarch" not in message
+    def test_dry_run_missing_dataset_fails(self, archive, tmp_path):
+        fake = FakeDsarch(dataset_exists=False)
+        with patch.object(da.subprocess, "run", side_effect=fake):
+            with pytest.raises(DsarchArchivedError, match="does not exist"):
+                dsarch_archived(_json(tmp_path), DSID, "glade", NC4, dry_run=True)
+        assert fake.commands == [["dsarch", "-gd", "-ds", DSID]]
+
+    def test_dry_run_needs_dsarch_on_path(self, archive, tmp_path, which):
+        which.return_value = None
+        with patch.object(da.subprocess, "run") as run:
+            with pytest.raises(DsarchArchivedError, match="not found on PATH"):
+                dsarch_archived(_json(tmp_path), DSID, "glade", NC4, dry_run=True)
+        run.assert_not_called()
+
+    def test_missing_dataset_errors_out(self, archive, tmp_path, log):
+        """A dataset not in dsarch stops the run before -sd; nothing is changed."""
+        fake = FakeDsarch(dataset_exists=False)
+        with patch.object(da.subprocess, "run", side_effect=fake):
+            with pytest.raises(DsarchArchivedError, match=f"Dataset {DSID} does not exist"):
+                dsarch_archived(_json(tmp_path), DSID, "glade", NC4)
+        assert fake.commands == [["dsarch", "-gd", "-ds", DSID]]
 
     def test_existing_dataset_warns(self, archive, tmp_path, log):
         fake = FakeDsarch(dataset_exists=True)
         with patch.object(da.subprocess, "run", side_effect=fake):
             dsarch_archived(_json(tmp_path), DSID, "glade", NC4)
         warnings = []
-        created = []
         for call in log.call_args_list:
             if call.args[1] == "WARNING" and "already exists in dsarch" in call.args[2]:
                 warnings.append(call)
-            if "created in dsarch" in call.args[2]:
-                created.append(call)
         assert len(warnings) == 1
         assert f"belongs to {DSID}" in warnings[0].args[2]
-        assert created == []
+        assert fake.commands[0] == ["dsarch", "-gd", "-ds", DSID]
         assert len(fake.with_flag("-sw")) == 2  # still proceeds
 
     def test_title_with_spaces_is_one_argument(self, archive, tmp_path, dsarch):
@@ -307,6 +315,32 @@ class TestFailures:
         with patch.object(da.subprocess, "run", side_effect=fake):
             with pytest.raises(DsarchArchivedError, match="2 group"):
                 dsarch_archived(_json(tmp_path), DSID, "glade", NC4)
+
+    def test_sw_input_file_deleted_on_success(self, inputdir, dsarch):
+        ok = da._set_group_webfiles("/bin/dsarch", DSID, "runA", 1, [("runA/diag.1.nc", "hdf5nc4")],
+                                    False, False, False)
+        assert ok
+        assert len(dsarch.inputfiles) == 1
+        assert list(inputdir.iterdir()) == []
+
+    def test_sw_input_file_kept_on_failure(self, inputdir, log):
+        fake = FakeDsarch(fail_on="-sw")
+        with patch.object(da.subprocess, "run", side_effect=fake):
+            ok = da._set_group_webfiles("/bin/dsarch", DSID, "runA", 1,
+                                        [("runA/diag.1.nc", "hdf5nc4")], False, False, False)
+        assert not ok
+        kept = list(inputdir.iterdir())
+        assert len(kept) == 1
+        assert kept[0].read_text().splitlines()[2] == "runA/diag.1.nc<:>1<:>hdf5nc4<:>"
+        assert log.call_args.args[1] == "ERROR"
+        assert log.call_args.kwargs["inputfile"] == str(kept[0])
+
+    def test_sw_input_file_kept_when_dsarch_cannot_start(self, inputdir):
+        with patch.object(da.subprocess, "run", side_effect=OSError("no such file")):
+            ok = da._set_group_webfiles("/bin/dsarch", DSID, "runA", 1,
+                                        [("runA/diag.1.nc", "hdf5nc4")], False, False, False)
+        assert not ok
+        assert len(list(inputdir.iterdir())) == 1
 
     def test_nothing_matched(self, archive, tmp_path, dsarch):
         with pytest.raises(DsarchArchivedError, match="No archived files"):
@@ -467,10 +501,9 @@ class TestObjectStorage:
         with patch.object(da, "GLADE_DIR", tmp_path / "missing"):
             assert dsarch_archived(_json(tmp_path), DSID, "object", NC4)
 
-    def test_dry_run_lists_but_runs_nothing(self, tmp_path, s3, which):
-        with patch.object(da.subprocess, "run") as run:
-            registered = dsarch_archived(_json(tmp_path), DSID, "object", NC4, dry_run=True)
-        run.assert_not_called()
+    def test_dry_run_lists_but_only_checks_dataset(self, tmp_path, s3, dsarch):
+        registered = dsarch_archived(_json(tmp_path), DSID, "object", NC4, dry_run=True)
+        assert dsarch.commands == [["dsarch", "-gd", "-ds", DSID]]
         assert len(registered) == 3
 
     def test_no_objects(self, tmp_path, dsarch):
@@ -515,22 +548,28 @@ class TestCli:
         return mock
 
     def test_object_storage_and_bucket(self):
-        mock = self._run("-g", "G", "-i", DSID, "--storage", "object", "--bucket", "b", "-f", "netcdf4")
+        mock = self._run("-g", "G", "-i", DSID, "--storage", "object", "--bucket", "b",
+                         "--data-format", "netcdf4")
         mock.assert_called_once_with(Path("G"), DSID, "object", ["netcdf4"], bucket="b",
                                      backup_flag="D", data_access="B", gatherxml=True,
                                      dry_run=False, debug=False)
 
     def test_default_bucket(self):
-        mock = self._run("-g", "G", "-i", DSID, "--storage", "glade", "-f", "csv")
+        mock = self._run("-g", "G", "-i", DSID, "--storage", "glade", "--data-format", "csv")
         assert mock.call_args.kwargs["bucket"] == "gdex-data"
 
     @pytest.mark.parametrize("argv", [
-        ["-g", "G", "-i", DSID, "-f", "netcdf4"],                      # --storage missing
-        ["-g", "G", "-i", DSID, "--storage", "s3", "-f", "netcdf4"],   # not a choice
+        ["-g", "G", "-i", DSID, "--data-format", "netcdf4"],                     # --storage missing
+        ["-g", "G", "-i", DSID, "--storage", "s3", "--data-format", "netcdf4"],  # not a choice
     ])
     def test_bad_storage_argument(self, argv):
         with pytest.raises(SystemExit):
             self._run(*argv)
+
+    def test_no_short_form_for_data_format(self):
+        """-f is reserved for single-file tools (see DEVELOPER_GUIDE.md)."""
+        with pytest.raises(SystemExit):
+            self._run("-g", "G", "-i", DSID, "--storage", "glade", "-f", "netcdf4")
 
     def test_same_storage_options_as_exchange_to_archive(self):
         from gdexws.tools import exchange_to_archive as eta
