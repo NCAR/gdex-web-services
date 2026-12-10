@@ -31,6 +31,15 @@ def boreas():
         yield client, exists
 
 
+@pytest.fixture(autouse=True)
+def inputdir(tmp_path):
+    """gdexcp input files go to a temporary folder instead of GDEXCP_INPUTFILE_DIR."""
+    folder = tmp_path / "gdexcp_inputfiles"
+    folder.mkdir()
+    with patch.object(eta, "GDEXCP_INPUTFILE_DIR", folder):
+        yield folder
+
+
 @pytest.fixture
 def roots(tmp_path):
     """Temporary exchange (allowed source) and /gdex/data stand-ins."""
@@ -174,6 +183,27 @@ class TestObject:
         exchange_to_archive(_setup(exchange, tmp_path), DSID, "object")
         listing = gdexcp.commands[0][gdexcp.commands[0].index("-i") + 1]
         assert not Path(listing).exists()
+
+    def test_list_file_is_written_in_inputfile_dir(self, roots, tmp_path, gdexcp, inputdir):
+        exchange, _ = roots
+        exchange_to_archive(_setup(exchange, tmp_path), DSID, "glade")
+        for command in gdexcp.commands:
+            listing = Path(command[command.index("-i") + 1])
+            assert listing.parent == inputdir
+            assert listing.name.startswith(f"{DSID}-")
+            assert listing.name.endswith(".inputfile.txt")
+        assert list(inputdir.iterdir()) == []  # all deleted afterwards
+
+    def test_unwritable_inputfile_dir_fails_and_runs_nothing(self, roots, tmp_path, gdexcp, log):
+        exchange, _ = roots
+        with patch.object(eta, "GDEXCP_INPUTFILE_DIR", tmp_path / "no_such_dir"):
+            with pytest.raises(ExchangeToArchiveError):
+                exchange_to_archive(_setup(exchange, tmp_path), DSID, "glade")
+        assert gdexcp.commands == []
+        messages = []
+        for call in log.call_args_list:
+            messages.append(call.args[2])
+        assert "Could not write the gdexcp input file" in messages
 
 
 class TestSkipsAndFailures:
