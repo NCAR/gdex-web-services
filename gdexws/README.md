@@ -76,6 +76,16 @@ Add this to the `gdexdata` crontab to upgrade `gdexws` every day at 03:00:
 
 Check `/glade/u/home/gdexdata/gdexwsenv-upgrade.log` for the result of each run.
 
+### Manual upgrade (gdexws only)
+
+To upgrade just `gdexws` right away without waiting for the cron job, run as `gdexdata` (`sudo -iu gdexdata`):
+
+```bash
+/glade/u/home/gdexdata/gdexwsenv/bin/python -m pip install --upgrade "gdexws>=0.1.1"
+```
+
+Leaving out `[hpc]` and keeping pip's default upgrade strategy (`only-if-needed`) leaves the installed `rda-python-*` packages at their current versions; they are upgraded only if the new `gdexws` requires a newer version.
+
 ### Manual upgrade (all packages)
 
 When the other packages (`rda-python-*`) need upgrading, run as `gdexdata` (`sudo -iu gdexdata`):

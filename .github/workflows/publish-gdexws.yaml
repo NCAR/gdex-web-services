@@ -86,7 +86,9 @@ jobs:
   publish:
     needs: build
     runs-on: ubuntu-latest
-    environment: pypi
+    environment:
+      name: pypi
+      url: https://pypi.org/project/gdexws/
     permissions:
       id-token: write   # PyPI Trusted Publishing (OIDC)
       contents: write   # push the release tag after a successful upload
@@ -109,5 +111,12 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "v${{ needs.build.outputs.version }}" -m "gdexws ${{ needs.build.outputs.version }}"
+          git tag -a "v${{ needs.build.outputs.version }}" \
+            -m "gdexws ${{ needs.build.outputs.version }}" \
+            -m "PyPI: https://pypi.org/project/gdexws/"
           git push origin "v${{ needs.build.outputs.version }}"
+
+      - name: Print the PyPI URL
+        run: |
+          echo "Published gdexws ${{ needs.build.outputs.version }}: https://pypi.org/project/gdexws/"
+          echo "Published gdexws ${{ needs.build.outputs.version }} to PyPI: https://pypi.org/project/gdexws/" >> "$GITHUB_STEP_SUMMARY"
