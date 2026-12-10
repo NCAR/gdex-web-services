@@ -40,6 +40,10 @@ ALLOWED_SOURCE_ROOTS = (Path(EXCHANGE_DIR),)
 GLADE_DIR = Path("/gdex/data/")
 ALLOWED_TARGET_ROOTS = (GLADE_DIR,)
 
+# Where the gdexcp -i file lists are written (and deleted once gdexcp is done):
+# a fixed folder that gdexdata, which gdexcp runs as, can read whoever runs the tool.
+GDEXCP_INPUTFILE_DIR = Path("/gdex/data/exchange/Web-services/gdexcp_inputfiles")
+
 DEFAULT_BUCKET = "gdex-data"
 GDEXCP_THREADS = "16"  # gdexcp -m: parallel copies (glade and object storage)
 _DATASET_ID_RE = re.compile(r"^d\d{6}$")
@@ -228,16 +232,26 @@ def _copy_group(exe, group_key, files, target_args, target, dataset_id, dry_run,
     tuple of (list of str, list of pathlib.Path)
         Copied destinations, and source files that failed.
     """
-    # gdexcp runs as gdexdata, so the list must be readable by it (0644);
-    # the tmp input file is deleted once gdexcp is done.
-    with tempfile.NamedTemporaryFile(
-        "w", prefix=f"{dataset_id}-", suffix=".inputfile.txt", delete=False) as listing:
-        for file_path in files:
-            listing.write(f"{file_path}\n")
+    # The list goes in GDEXCP_INPUTFILE_DIR with a unique name and is deleted once
+    # gdexcp is done.
     try:
+        with tempfile.NamedTemporaryFile(
+                "w", prefix=f"{dataset_id}-", suffix=".inputfile.txt", dir=GDEXCP_INPUTFILE_DIR,
+                delete=False, encoding="utf-8") as listing:
+            for file_path in files:
+                listing.write(f"{file_path}\n")
+    except OSError as exc:
+        service_log(COMMAND_NAME, "ERROR", "Could not write the gdexcp input file", group=group_key,
+                    folder=str(GDEXCP_INPUTFILE_DIR), error=str(exc))
+        # return copied, failed list
+        return [], list(files)
+
+    try:
+        # gdexcp runs as gdexdata through the setuid wrapper, so the file must be
+        # readable by it (NamedTemporaryFile makes it 0600), as in dsarch-archived.
         os.chmod(listing.name, 0o644)
         if dry_run:
-            service_log(COMMAND_NAME, "INFO", f"Dry run: {len(files)} file(s) in the -i list",
+            service_log(COMMAND_NAME, "INFO", f"Dry run: {len(files)} file(s) in the -i list for gdexcp",
                         group=group_key, target=target)
         error = _gdexcp([exe, "-i", listing.name, *target_args], dry_run, debug)
     finally:
