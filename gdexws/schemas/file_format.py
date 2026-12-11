@@ -78,7 +78,7 @@ class FileFormat:
 FORMATS: List[FileFormat] = [
     FileFormat(
         name="netcdf3",             # what the user enters (--data-format netcdf3)
-        dsarch_format="cfnetcdf",   # what dsarch records
+        dsarch_format="cfnetcdf",   # what dsarch/gatherxml records
         extensions=(".nc",),        # every extension to look for
     ),
     FileFormat(
