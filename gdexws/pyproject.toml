@@ -28,7 +28,7 @@ dependencies = [
 # exchange-to-archive and dsarch-archived run. Install with "gdexws[hpc]".
 hpc = [
     "rda-python-common>=3.0.28",
-    "rda-python-dsarch>=3.0.17",
+    "rda-python-dsarch>=3.0.20",
     "rda-python-miscs>=3.0.11",
 ]
 
