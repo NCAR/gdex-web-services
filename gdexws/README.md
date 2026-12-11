@@ -58,12 +58,12 @@ source /glade/u/home/gdexdata/gdexwsenv/bin/activate.csh    # csh/tcsh
 
 These let specialists run tools such as `gdexcp` as `gdexdata`, so copied files get the right owner and permissions.
 
-**Important:** Run all of the following commands as `gdexdata`. Start a login shell as that user with `sudo -u gdexdata -i`, then run the commands below in that shell.
+**Important:** Run all of the following commands as `gdexdata`. Start a login shell as that user with `sudo -u gdexdata -i`, then run the commands below in that shell within the `gdexwsenv` env activated.
 
 ```bash
 pywrapper-install -c                              # compile pywrapper (owned by gdexdata, setuid, mode 4750)
-pywrapper-install --pgstart --username gdexdata   # create pgstart_gdexdata
-pywrapper-install -l all                          # create the dsarch/gdexcp symlinks through pgstart_gdexdata
+pywrapper-install --pgstart --username gdexdata   # create pgstart_gdexdata (if in the env this has never been run before)
+pywrapper-install -l all                          # create the dsarch/gdexcp... symlinks through pgstart_gdexdata
 ```
 
 ### Daily automatic upgrade (gdexws only)
@@ -96,7 +96,7 @@ When the other packages (`rda-python-*`) need upgrading, run as `gdexdata` (`sud
 
 # 2. Rebuild the setuid wrappers (no sudo needed again)
 /glade/u/home/gdexdata/gdexwsenv/bin/pywrapper-install -u       # recompile pywrapper and reinstall all pgstart_USER binaries
-/glade/u/home/gdexdata/gdexwsenv/bin/pywrapper-install -l all   # link any new setuid_* program the upgrade added
+/glade/u/home/gdexdata/gdexwsenv/bin/pywrapper-install -l all   # link any "new" setuid_* program the upgrade added (if not new rda-python-xxx is installed this is not required)
 ```
 
 ## CLI Commands
