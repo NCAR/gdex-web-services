@@ -334,6 +334,8 @@ class TestFailures:
         assert kept[0].read_text().splitlines()[2] == "runA/diag.1.nc<:>1<:>hdf5nc4<:>"
         assert log.call_args.args[1] == "ERROR"
         assert log.call_args.kwargs["inputfile"] == str(kept[0])
+        assert log.call_args.kwargs["command"] == (
+            f"/bin/dsarch {DSID} -sw -if {kept[0]} -wt D")
 
     def test_sw_input_file_kept_when_dsarch_cannot_start(self, inputdir):
         with patch.object(da.subprocess, "run", side_effect=OSError("no such file")):

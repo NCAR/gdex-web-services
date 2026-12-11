@@ -442,8 +442,10 @@ def _set_group_webfiles(exe, dataset_id, group_key, group_index, webfiles, gathe
             os.unlink(listing.name)
 
     if not ok:
+        # the full command, quoted as a shell would need it, so it can be rerun by hand
         service_log(COMMAND_NAME, "ERROR", "dsarch -sw failed; input file kept for debugging",
-                    group=group_key, files=len(webfiles), inputfile=listing.name, error=output)
+                    group=group_key, files=len(webfiles), inputfile=listing.name,
+                    command_line_failed=shlex.join([exe, *args]), error=output)
         return False
     return True
 
