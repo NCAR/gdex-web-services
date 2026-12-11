@@ -17,6 +17,9 @@ The steps are:
 3. For each group with a ``file_pattern``, find its files in the archive (folder or
    bucket prefix), write a dsarch input file listing them, and set them as web files with
    ``dsarch -sw -if <input file>`` (gathering the XML metadata by default).
+4. If the XML metadata was gathered (``-gx -rs``, i.e. without ``--no-gatherxml``) and
+   at least one group's files were set, refresh the dataset's web summary once with
+   ``scm -d <dataset-id> -rw all``.
 
 The input file has the form (its name starts with the dataset ID)::
 
@@ -101,15 +104,16 @@ def _confirm_relative(path: str, what: str) -> str:
     return norm
 
 
-def _run_dsarch(exe: str, args: List[str], dry_run: bool, debug: bool) -> Tuple[bool, str]:
-    """Run one dsarch command.
+def _run_gdex_tool(exe: str, args: List[str], dry_run: bool, debug: bool) -> Tuple[bool, str]:
+    """Run one external tool command (dsarch or scm), without a shell.
 
     Parameters
     ----------
     exe : str
-        dsarch executable (from the gdexws environment, installed by ``gdexws[hpc]``).
+        Executable: dsarch (from the gdexws environment, installed by ``gdexws[hpc]``),
+        or scm (the system setuid tool, for ``_refresh_web_summary``).
     args : list of str
-        dsarch arguments, without ``dsarch`` itself.
+        Arguments, without the executable itself.
     dry_run, debug : bool
         See ``dsarch_archived``.
 
@@ -119,7 +123,7 @@ def _run_dsarch(exe: str, args: List[str], dry_run: bool, debug: bool) -> Tuple[
         Whether it succeeded, and its output (stderr on failure).
     """
     # No shell: every argument (group names and titles with spaces included)
-    # reaches dsarch as one argument. shlex.join is only for the log line.
+    # reaches the tool as one argument. shlex.join is only for the log line.
     command = [exe, *args]
     if dry_run:
         service_log(COMMAND_NAME, "INFO", "Dry run: would run command " + shlex.join(command))
@@ -139,7 +143,7 @@ def _run_dsarch(exe: str, args: List[str], dry_run: bool, debug: bool) -> Tuple[
     return True, result.stdout.strip()
 
 
-def _check_dataset_exists(exe: str, dataset_id: str, debug: bool) -> bool:
+def _check_dataset_exists(dsarch_exe: str, dataset_id: str, debug: bool) -> bool:
     """Whether the dataset is already in dsarch (RDADB), asked with ``dsarch -gd``.
 
     ``-gd`` only reads, so it runs in a dry run too. For a missing dataset dsarch
@@ -156,7 +160,7 @@ def _check_dataset_exists(exe: str, dataset_id: str, debug: bool) -> bool:
     DsarchArchivedError
         If dsarch fails in any other way, so it is unknown whether the dataset exists.
     """
-    command = [exe, "-gd", "-ds", dataset_id]
+    command = [dsarch_exe, "-gd", "-ds", dataset_id]
     if debug:
         service_log(COMMAND_NAME, "DEBUG", "Running command " + shlex.join(command))
 
@@ -177,7 +181,7 @@ def _check_dataset_exists(exe: str, dataset_id: str, debug: bool) -> bool:
     raise DsarchArchivedError(f"Could not check whether dataset {dataset_id} exists in dsarch: {output}")
 
 
-def _set_dataset(exe, dataset_id, backup_flag, data_access, location, dry_run, debug) -> None:
+def _set_dataset(dsarch_exe, dataset_id, backup_flag, data_access, location, dry_run, debug) -> None:
     """Set the dataset level properties with ``dsarch -sd``.
 
     Raises
@@ -187,7 +191,7 @@ def _set_dataset(exe, dataset_id, backup_flag, data_access, location, dry_run, d
     """
     args = ["-sd", "-ds", dataset_id,
             "-bf", backup_flag, "-da", data_access, "-lc", location]
-    ok, output = _run_dsarch(exe, args, dry_run, debug)
+    ok, output = _run_gdex_tool(dsarch_exe, args, dry_run, debug)
     if not ok:
         raise DsarchArchivedError(
             f"Could not set dataset {dataset_id} in dsarch (is it created in the metadata manager?): {output}")
@@ -195,7 +199,7 @@ def _set_dataset(exe, dataset_id, backup_flag, data_access, location, dry_run, d
                 backup_flag=backup_flag, data_access=data_access, location=location)
 
 
-def _check_create_group(exe, dataset_id, group_key, group, dry_run, debug) -> None:
+def _check_create_group(dsarch_exe, dataset_id, group_key, group, dry_run, debug) -> None:
     """Create the group's index with ``dsarch -sg`` unless ``dsarch -gg`` finds it.
 
     Raises
@@ -211,7 +215,7 @@ def _check_create_group(exe, dataset_id, group_key, group, dry_run, debug) -> No
 
     # in a dry run nothing is checked, so the create command is always shown
     if not dry_run:
-        exists, _ = _run_dsarch(exe, [dataset_id, "-gg", "-gi", group_index], dry_run, debug)
+        exists, _ = _run_gdex_tool(dsarch_exe, [dataset_id, "-gg", "-gi", group_index], dry_run, debug)
         if exists:
             service_log(COMMAND_NAME, "INFO", "Group index already exists", group=group_key,
                         group_index=group_index)
@@ -224,7 +228,7 @@ def _check_create_group(exe, dataset_id, group_key, group, dry_run, debug) -> No
     if group.get("web_path"):
         args.extend(["-wp", str(group["web_path"])])
 
-    ok, output = _run_dsarch(exe, args, dry_run, debug)
+    ok, output = _run_gdex_tool(dsarch_exe, args, dry_run, debug)
     if not ok:
         raise DsarchArchivedError(f"Could not create group index {group_index}: {output}")
     service_log(COMMAND_NAME, "INFO", "Group index created", group=group_key, group_index=group_index)
@@ -396,7 +400,29 @@ def _get_group_webfiles(group_key, group, entries: Dict[str, bool],
     return webfiles
 
 
-def _set_group_webfiles(exe, dataset_id, group_key, group_index, webfiles, gatherxml,
+def _refresh_web_summary(scm_exe: str, dataset_id: str, dry_run: bool, debug: bool) -> bool:
+    """Refresh the dataset's web summary with ``scm -d <dataset_id> -rw all``.
+
+    Run once after the ``dsarch -sw -gx -rs`` calls, so the summary includes the
+    XML metadata they gathered.
+    Only needed when -gx & -rs are used to gather XML metadata.
+
+    Returns
+    -------
+    bool
+        Whether scm succeeded.
+    """
+    args = ["-d", dataset_id, "-rw", "all"]
+    ok, output = _run_gdex_tool(scm_exe, args, dry_run, debug)
+    if not ok:
+        service_log(COMMAND_NAME, "ERROR", "scm -rw failed", dataset_id=dataset_id,
+                    command_line_failed=shlex.join([scm_exe, *args]), error=output)
+        return False
+    service_log(COMMAND_NAME, "INFO", "Refreshed the web summary with scm", dataset_id=dataset_id)
+    return True
+
+
+def _set_group_webfiles(dsarch_exe, dataset_id, group_key, group_index, webfiles, gatherxml,
                         dry_run, debug) -> bool:
     """Write one dsarch inputfile for the group and run ``dsarch -sw -if`` on it.
 
@@ -421,6 +447,10 @@ def _set_group_webfiles(exe, dataset_id, group_key, group_index, webfiles, gathe
                     folder=str(DSARCH_INPUTFILE_DIR), error=str(exc))
         return False
 
+    # output inputfile path for debugging purposes
+    service_log(COMMAND_NAME, "INFO", "Wrote dsarch input file", group=group_key,
+                files=len(webfiles), inputfile=listing.name)
+
     args = [dataset_id, "-sw"]
     if gatherxml:
         # -rs: the faster XML gathering
@@ -435,7 +465,7 @@ def _set_group_webfiles(exe, dataset_id, group_key, group_index, webfiles, gathe
         if dry_run:
             service_log(COMMAND_NAME, "INFO", f"Dry run: {len(webfiles)} file(s) in the input file",
                         group=group_key)
-        ok, output = _run_dsarch(exe, args, dry_run, debug)
+        ok, output = _run_gdex_tool(dsarch_exe, args, dry_run, debug)
     finally:
         # also reached if something above raises: the file is then kept as well
         if ok:
@@ -445,7 +475,7 @@ def _set_group_webfiles(exe, dataset_id, group_key, group_index, webfiles, gathe
         # the full command, quoted as a shell would need it, so it can be rerun by hand
         service_log(COMMAND_NAME, "ERROR", "dsarch -sw failed; input file kept for debugging",
                     group=group_key, files=len(webfiles), inputfile=listing.name,
-                    command_line_failed=shlex.join([exe, *args]), error=output)
+                    command_line_failed=shlex.join([dsarch_exe, *args]), error=output)
         return False
     return True
 
@@ -498,7 +528,8 @@ def dsarch_archived(
         File lists open on the GDEX UI: ``B`` both, ``C`` complete list only,
         ``F`` facet/group list only. Default: ``B``.
     gatherxml : bool
-        Gather the XML metadata (``-gx -rs``). Default: True.
+        Gather the XML metadata (``-gx -rs``), then refresh the web summary once with
+        ``scm -d <dataset_id> -rw all`` (scm must be on PATH). Default: True.
     dry_run : bool
         Log the dsarch commands that would change dsarch without running them. The
         read-only dataset check (``dsarch -gd``) still runs, so dsarch must be on PATH.
@@ -514,7 +545,8 @@ def dsarch_archived(
     ------
     DsarchArchivedError
         If the dataset ID, options or JSON are invalid, the dataset is not in dsarch
-        (also in a dry run), the dataset cannot be set, any group fails, or no file
+        (also in a dry run), the dataset cannot be set, any group fails, scm fails
+        or is not on PATH (with ``gatherxml``), or no file
         was found.
 
     Examples
@@ -560,13 +592,21 @@ def dsarch_archived(
 
     # check if the dsarch executable is available on PATH (gdexws[hpc] installs it);
     # needed in a dry run too, for the read-only dataset check below
-    exe = shutil.which("dsarch")
-    if exe is None:
+    dsarch_exe = shutil.which("dsarch")
+    if dsarch_exe is None:
         raise DsarchArchivedError("Required tool 'dsarch' was not found on PATH")
+    # scm refreshes the web summary after -gx -rs; it is a system setuid tool, not
+    # part of gdexws[hpc]. Checked up front so a missing scm fails before dsarch changes anything.
+    scm_exe = None
+    if gatherxml:
+        scm_exe = shutil.which("scm")
+        if scm_exe is None:
+            raise DsarchArchivedError("Required tool 'scm' was not found on PATH "
+                                      "(needed to refresh the web summary; or use --no-gatherxml)")
 
     # safety check: the dataset must already be in dsarch before -sd touches it
     # (read only, so it also runs in a dry run)
-    dataset_exists = _check_dataset_exists(exe, dataset_id, debug)
+    dataset_exists = _check_dataset_exists(dsarch_exe, dataset_id, debug)
     if dataset_exists:
         service_log(COMMAND_NAME, "WARNING",
                     f"Dataset {dataset_id} already exists in dsarch; make sure the archived data "
@@ -576,14 +616,15 @@ def dsarch_archived(
         raise DsarchArchivedError(f"Dataset {dataset_id} does not exist. Need dataset ID creation from Metadata manager first")
 
     # dataset level settings
-    _set_dataset(exe, dataset_id, backup_flag, data_access, STORAGE_LOCATIONS[storage], dry_run, debug)
+    _set_dataset(dsarch_exe, dataset_id, backup_flag, data_access, STORAGE_LOCATIONS[storage],
+                 dry_run, debug)
 
     registered: List[str] = []
     failed: List[str] = []
     for group_key, group in groups.items():
         service_log(COMMAND_NAME, "INFO", f"Processing group '{group_key}'")
         try:
-            _check_create_group(exe, dataset_id, group_key, group, dry_run, debug)
+            _check_create_group(dsarch_exe, dataset_id, group_key, group, dry_run, debug)
         except DsarchArchivedError as exc:
             # A bad group must not stop the others; it still fails the run at the end.
             service_log(COMMAND_NAME, "ERROR", str(exc), group=group_key)
@@ -604,8 +645,8 @@ def dsarch_archived(
             service_log(COMMAND_NAME, "WARNING", "No archived files to set", group=group_key)
             continue
 
-        ok = _set_group_webfiles(exe, dataset_id, group_key, group["group_index"], webfiles, gatherxml,
-                                 dry_run, debug)
+        ok = _set_group_webfiles(dsarch_exe, dataset_id, group_key, group["group_index"], webfiles,
+                                 gatherxml, dry_run, debug)
         if not ok:
             failed.append(group_key)
             continue
@@ -613,9 +654,18 @@ def dsarch_archived(
             registered.append(webfile)
         service_log(COMMAND_NAME, "INFO", f"Set {len(webfiles)} web file(s)", group=group_key)
 
+    # only when -gx -rs was in the dsarch -sw commands, and at least one of them succeeded
+    scm_ok = True
+    if gatherxml and registered:
+        scm_ok = _refresh_web_summary(scm_exe, dataset_id, dry_run, debug)
+
     if failed:
-        raise DsarchArchivedError(
-            f"{len(failed)} group(s) failed in dsarch: {', '.join(failed)}; check the log")
+        message = f"{len(failed)} group(s) failed in dsarch: {', '.join(failed)}"
+        if not scm_ok:
+            message = message + "; scm -rw also failed"
+        raise DsarchArchivedError(message + "; check the log")
+    if not scm_ok:
+        raise DsarchArchivedError(f"scm -d {dataset_id} -rw all failed; check the log")
     if not registered:
         # Usually a wrong JSON or pattern, or exchange-to-archive not run yet.
         raise DsarchArchivedError(f"No archived files found for the groups in {group_json}")
@@ -653,7 +703,8 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
                         help="Data format(s) of the files to register; each looks for its own "
                              "extensions (" + ", ".join(looks_for) + ")")
     parser.add_argument("--no-gatherxml", action="store_true",
-                        help="Do not gather the XML metadata (-gx -rs)")
+                        help="Do not gather the XML metadata (-gx -rs); scm -rw all is then "
+                             "not run either")
     parser.add_argument("--dry-run", action="store_true", help="Log the dsarch commands without running them "
                              "(the read-only dataset check still runs; dsarch must be on PATH)")
 

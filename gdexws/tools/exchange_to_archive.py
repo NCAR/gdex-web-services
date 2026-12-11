@@ -206,12 +206,12 @@ def _check_unique_destinations(group_key: str, pairs: List[Tuple[Path, str]]) ->
             f"Group '{group_key}' has files that would overwrite each other: {'; '.join(clashes)}")
 
 
-def _copy_group(exe, group_key, files, target_args, target, dataset_id, dry_run, debug):
+def _copy_group(gdexcp_exe, group_key, files, target_args, target, dataset_id, dry_run, debug):
     """Copy files (one inputfile list) into one target folder with one ``gdexcp -i <file list>`` call.
 
     Parameters
     ----------
-    exe : str
+    gdexcp_exe : str
         gdexcp executable.
     group_key : str
         Group name, for the log.
@@ -254,7 +254,7 @@ def _copy_group(exe, group_key, files, target_args, target, dataset_id, dry_run,
         if dry_run:
             service_log(COMMAND_NAME, "INFO", f"Dry run: {len(files)} file(s) in the -i list for gdexcp",
                         group=group_key, target=target)
-        error = _gdexcp([exe, "-i", listing.name, *target_args], dry_run, debug)
+        error = _gdexcp([gdexcp_exe, "-i", listing.name, *target_args], dry_run, debug)
         succeeded = error is None
     finally:
         # also reached if something above raises: the file is then kept as well
@@ -346,10 +346,10 @@ def exchange_to_archive(
         raise ExchangeToArchiveError(f"No groups in {group_json}")
 
     # check if the gdexcp executable is available on PATH
-    exe = "gdexcp"
+    gdexcp_exe = "gdexcp"
     if not dry_run:
-        exe = shutil.which("gdexcp")
-        if exe is None:
+        gdexcp_exe = shutil.which("gdexcp")
+        if gdexcp_exe is None:
             raise ExchangeToArchiveError("Required tool 'gdexcp' was not found on PATH")
 
     archive_dir = GLADE_DIR / dataset_id
@@ -434,7 +434,7 @@ def exchange_to_archive(
 
             # execute copy
             done, bad = _copy_group(
-                exe, group_key, copy_files, target_args, target, dataset_id,
+                gdexcp_exe, group_key, copy_files, target_args, target, dataset_id,
                 dry_run, debug
             )
             copied.extend(done)

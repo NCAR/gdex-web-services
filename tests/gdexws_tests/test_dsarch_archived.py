@@ -31,11 +31,23 @@ def inputdir(tmp_path):
         yield folder
 
 
+# tools a test leaves off PATH; the which fixture finds every other tool as /bin/<name>
+MISSING_TOOLS = set()
+
+
+def _fake_which(name):
+    if name in MISSING_TOOLS:
+        return None
+    return f"/bin/{name}"
+
+
 @pytest.fixture(autouse=True)
 def which():
-    """dsarch is found on PATH unless a test says otherwise."""
-    with patch.object(da.shutil, "which", return_value="/bin/dsarch") as mock:
+    """dsarch and scm are found on PATH (as /bin/<name>) unless a test adds them to MISSING_TOOLS."""
+    MISSING_TOOLS.clear()
+    with patch.object(da.shutil, "which", side_effect=_fake_which) as mock:
         yield mock
+    MISSING_TOOLS.clear()
 
 
 @pytest.fixture
@@ -62,10 +74,10 @@ class FakeDsarch:
         self.gd_result = gd_result  # (returncode, stdout, stderr) to override -gd
 
     def __call__(self, command, **kwargs):
-        # command is ["/bin/dsarch", <dsarch args>...], run without a shell;
-        # it is recorded as ["dsarch", <dsarch args>...]
-        assert command[0] == "/bin/dsarch"
-        args = ["dsarch", *command[1:]]
+        # command is ["/bin/dsarch" or "/bin/scm", <args>...], run without a shell;
+        # it is recorded as ["dsarch" or "scm", <args>...]
+        assert command[0] in ("/bin/dsarch", "/bin/scm")
+        args = [command[0].split("/")[-1], *command[1:]]
         dsarch_part = shlex.join(args) + " "
         self.commands.append(args)
         if "-if" in args:
@@ -254,8 +266,8 @@ class TestRegister:
                 dsarch_archived(_json(tmp_path), DSID, "glade", NC4, dry_run=True)
         assert fake.commands == [["dsarch", "-gd", "-ds", DSID]]
 
-    def test_dry_run_needs_dsarch_on_path(self, archive, tmp_path, which):
-        which.return_value = None
+    def test_dry_run_needs_dsarch_on_path(self, archive, tmp_path):
+        MISSING_TOOLS.add("dsarch")
         with patch.object(da.subprocess, "run") as run:
             with pytest.raises(DsarchArchivedError, match="not found on PATH"):
                 dsarch_archived(_json(tmp_path), DSID, "glade", NC4, dry_run=True)
@@ -323,6 +335,18 @@ class TestFailures:
         assert len(dsarch.inputfiles) == 1
         assert list(inputdir.iterdir()) == []
 
+    def test_sw_input_file_location_logged(self, inputdir, dsarch, log):
+        da._set_group_webfiles("/bin/dsarch", DSID, "runA", 1, [("runA/diag.1.nc", "hdf5nc4")],
+                               False, False, False)
+        wrote = []
+        for call in log.call_args_list:
+            if call.args[1] == "INFO" and call.args[2] == "Wrote dsarch input file":
+                wrote.append(call)
+        assert len(wrote) == 1
+        listing = Path(dsarch.commands[0][dsarch.commands[0].index("-if") + 1])
+        assert wrote[0].kwargs["inputfile"] == str(listing)
+        assert listing.parent == inputdir
+
     def test_sw_input_file_kept_on_failure(self, inputdir, log):
         fake = FakeDsarch(fail_on="-sw")
         with patch.object(da.subprocess, "run", side_effect=fake):
@@ -334,7 +358,7 @@ class TestFailures:
         assert kept[0].read_text().splitlines()[2] == "runA/diag.1.nc<:>1<:>hdf5nc4<:>"
         assert log.call_args.args[1] == "ERROR"
         assert log.call_args.kwargs["inputfile"] == str(kept[0])
-        assert log.call_args.kwargs["command"] == (
+        assert log.call_args.kwargs["command_line_failed"] == (
             f"/bin/dsarch {DSID} -sw -if {kept[0]} -wt D")
 
     def test_sw_input_file_kept_when_dsarch_cannot_start(self, inputdir):
@@ -377,8 +401,8 @@ class TestFailures:
         with pytest.raises(DsarchArchivedError, match="Archive folder"):
             dsarch_archived(_json(tmp_path), "d999999", "glade", NC4)
 
-    def test_dsarch_not_on_path(self, archive, tmp_path, which):
-        which.return_value = None
+    def test_dsarch_not_on_path(self, archive, tmp_path):
+        MISSING_TOOLS.add("dsarch")
         with patch.object(da.subprocess, "run") as run:
             with pytest.raises(DsarchArchivedError, match="'dsarch' was not found"):
                 dsarch_archived(_json(tmp_path), DSID, "glade", NC4)
@@ -389,6 +413,87 @@ class TestFailures:
         bad.write_text("{")
         with pytest.raises(DsarchArchivedError, match="Could not read"):
             dsarch_archived(bad, DSID, "glade", NC4)
+
+
+SCM = ["scm", "-d", DSID, "-rw", "all"]
+
+
+class TestScmRefresh:
+    """scm -d <dsid> -rw all runs once, after every dsarch -sw, only with -gx -rs."""
+
+    def test_runs_once_after_all_sw_with_gatherxml(self, archive, tmp_path, dsarch):
+        dsarch_archived(_json(tmp_path), DSID, "glade", NC4)
+        sw_commands = dsarch.with_flag("-sw")
+        assert len(sw_commands) == 2
+        for args in sw_commands:
+            assert "-gx" in args and "-rs" in args
+        assert dsarch.commands.count(SCM) == 1
+        assert dsarch.commands[-1] == SCM  # after every -sw
+
+    def test_not_run_without_gatherxml(self, archive, tmp_path, dsarch):
+        dsarch_archived(_json(tmp_path), DSID, "glade", NC4, gatherxml=False)
+        for args in dsarch.with_flag("-sw"):
+            assert "-gx" not in args
+        assert SCM not in dsarch.commands
+
+    def test_scm_not_needed_on_path_without_gatherxml(self, archive, tmp_path, dsarch):
+        MISSING_TOOLS.add("scm")
+        assert dsarch_archived(_json(tmp_path), DSID, "glade", NC4, gatherxml=False)
+
+    def test_scm_missing_fails_before_dsarch_runs(self, archive, tmp_path, dsarch):
+        MISSING_TOOLS.add("scm")
+        with pytest.raises(DsarchArchivedError, match="'scm' was not found on PATH"):
+            dsarch_archived(_json(tmp_path), DSID, "glade", NC4)
+        assert dsarch.commands == []
+
+    def test_dry_run_does_not_run_scm(self, archive, tmp_path, dsarch, log):
+        dsarch_archived(_json(tmp_path), DSID, "glade", NC4, dry_run=True)
+        assert dsarch.commands == [["dsarch", "-gd", "-ds", DSID]]
+        dry = []
+        for call in log.call_args_list:
+            if call.args[2] == "Dry run: would run command /bin/scm -d d430681 -rw all":
+                dry.append(call)
+        assert len(dry) == 1
+
+    def test_scm_failure_fails_run(self, archive, tmp_path, log):
+        fake = FakeDsarch(fail_on="scm -d")
+        with patch.object(da.subprocess, "run", side_effect=fake):
+            with pytest.raises(DsarchArchivedError, match=f"scm -d {DSID} -rw all failed"):
+                dsarch_archived(_json(tmp_path), DSID, "glade", NC4)
+        assert len(fake.with_flag("-sw")) == 2  # web files were still set
+        errors = []
+        for call in log.call_args_list:
+            if call.args[1] == "ERROR" and call.args[2] == "scm -rw failed":
+                errors.append(call)
+        assert len(errors) == 1
+        assert errors[0].kwargs["command_line_failed"] == f"/bin/scm -d {DSID} -rw all"
+
+    def test_runs_for_the_groups_that_succeeded(self, archive, tmp_path):
+        fake = FakeDsarch(fail_on="-gi 1 ")  # runA fails, runB is set
+        with patch.object(da.subprocess, "run", side_effect=fake):
+            with pytest.raises(DsarchArchivedError, match="1 group"):
+                dsarch_archived(_json(tmp_path), DSID, "glade", NC4)
+        assert fake.commands[-1] == SCM
+
+    def test_group_and_scm_failures_both_reported(self, archive, tmp_path):
+        fake = FakeDsarch(fail_on="-gi 1 ")
+        original = fake.__call__
+
+        def fail_scm_too(command, **kwargs):
+            if command[0] == "/bin/scm":
+                fake.commands.append(["scm", *command[1:]])
+                return subprocess.CompletedProcess(command, 1, "", "scm boom")
+            return original(command, **kwargs)
+
+        with patch.object(da.subprocess, "run", side_effect=fail_scm_too):
+            with pytest.raises(DsarchArchivedError, match="1 group.*scm -rw also failed"):
+                dsarch_archived(_json(tmp_path), DSID, "glade", NC4)
+
+    def test_not_run_when_nothing_was_set(self, archive, tmp_path, dsarch):
+        with pytest.raises(DsarchArchivedError, match="No archived files"):
+            dsarch_archived(_json(tmp_path, {"runA": _group(1, "runA", ["runA/none*"])}),
+                            DSID, "glade", NC4)
+        assert SCM not in dsarch.commands
 
 
 class FakeS3:
