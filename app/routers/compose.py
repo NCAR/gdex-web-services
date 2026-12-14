@@ -289,18 +289,19 @@ def post_transform(
     Parameters
     ----------
     request : TransformRequest
-        Request object containing files and transformation commands.
+        Request object containing the chain of tasks to run.
 
         Attributes:
-            files : List[str]
-                List of relative file paths to process.
-            commands : List[Command]
-                List of transformation commands. Each command must have:
-                - command: str - the operation type
-                - Additional key-value pairs for command-specific parameters
+            chain_tasks : List[ChainTask]
+                ("ChainTasks" in JSON) Tasks run in order in one PBS job;
+                the job stops at the first failing command. Each task has:
+                - files : List[str] ("Files") - relative file paths to process
+                - commands : List[Command] ("Commands") - each command must have:
+                    - command: str - the operation type
+                    - Additional key-value pairs for command-specific parameters
             callback_url : str, optional
-                ("CallbackUrl" in JSON) URL to POST the final result to
-                when the PBS job finishes.
+                ("CallbackUrl" in JSON) URL to POST the final result to once,
+                when the whole chain (the PBS job) finishes.
     issuer : str, optional
         Email or identifier of the person who initiated the request.
     specialist : str, optional
@@ -320,13 +321,17 @@ def post_transform(
     >>> curl -X POST https://gdex-services.k8s.ucar.edu/compose/transform \\
            -H "Content-Type: application/json" \\
            -d '{
-             "Files": ["Web-services/test.nc"],
-             "Commands": [
+             "ChainTasks": [
                {
-                 "command": "add_global_meta",
-                 "global-attr-name": "gdex_dsid",
-                 "global-attr-value": "d99ext9",
-                 "debug": true
+                 "Files": ["Web-services/test.nc"],
+                 "Commands": [
+                   {
+                     "command": "add_global_meta",
+                     "global-attr-name": "gdex_dsid",
+                     "global-attr-value": "d99ext9",
+                     "debug": true
+                   }
+                 ]
                }
              ],
              "CallbackUrl": ""
@@ -335,13 +340,23 @@ def post_transform(
     JSON payload example for the request:
     ```json
     {
-        "Files": ["Web-services/test.nc"],
-        "Commands": [
+        "ChainTasks": [
             {
-                "command": "add_global_meta",
-                "global-attr-name": "gdex_dsid",
-                "global-attr-value": "d99ext9",
-                "debug": true
+                "Files": ["Web-services/test.nc"],
+                "Commands": [
+                    {
+                        "command": "add_global_meta",
+                        "global-attr-name": "gdex_dsid",
+                        "global-attr-value": "d99ext9",
+                        "debug": true
+                    }
+                ]
+            },
+            {
+                "Files": [],
+                "Commands": [
+                    {"command": "create_exchange_dir", "username": "jdoe", "dirname": "d999999"}
+                ]
             }
         ],
         "CallbackUrl": "https://gdex.ucar.edu/submitportal/gdex-services-event/"
@@ -365,7 +380,7 @@ def post_transform(
 
     # fail fast: refuse any file path that escapes the exchange directory
     #  before anything is queued or any callback is sent
-    path_check = relpath_validate(request.files)
+    path_check = relpath_validate(request.all_files())
     if path_check is not True:
         return JSONResponse(status_code=403, content=path_check)
 
@@ -376,7 +391,7 @@ def post_transform(
         # Only place external_job_id is tied to who submitted it (not in the access log)
         logger.info(
             f"Transform queued external_job_id={external_job_id} issuer={issuer} specialist={specialist} "
-            f"files={len(request.files)} callback={'yes' if request.callback_url else 'no'}"
+            f"chain_tasks={len(request.chain_tasks)} files={len(request.all_files())} callback={'yes' if request.callback_url else 'no'}"
         )
     except Exception as e:
         # ex: Broker (Redis) unreachable — nothing was enqueued

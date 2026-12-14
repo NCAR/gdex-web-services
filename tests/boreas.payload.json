@@ -1,11 +1,17 @@
 {
-  "Files": ["Web-services/test.nc"],
-  "Commands": [
+  "ChainTasks": [
     {
-      "command": "add_global_meta",
-      "global-attr-name": "gdex_dsid",
-      "global-attr-value": "dPayLoadTestXX",
-      "debug": true
+      "Files": [
+        "Web-services/test.nc"
+      ],
+      "Commands": [
+        {
+          "command": "add_global_meta",
+          "global-attr-name": "gdex_dsid",
+          "global-attr-value": "dPayLoadTestXX",
+          "debug": true
+        }
+      ]
     }
   ]
 }
