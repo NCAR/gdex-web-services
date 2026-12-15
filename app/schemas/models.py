@@ -96,7 +96,11 @@ class TransformRequest(BaseModel):
                     {
                         "Files": [],
                         "Commands": [
-                            {"command": "create_exchange_dir", "username": "jdoe", "dirname": "d999999"}
+                            {
+                                "command": "create_exchange_dir",
+                                "username": "<UcarAccount>/<username>",
+                                "dirname": "<UcarAccount>-<ProjAbbreviation>"
+                            }
                         ]
                     },
                     {
@@ -105,7 +109,7 @@ class TransformRequest(BaseModel):
                             {
                                 "command": "copy_files",
                                 "source": "/glade/derecho/scratch/jdoe/run1",
-                                "target": "d999999"
+                                "target": "exchange_space_folder('<UcarAccount>-<ProjAbbreviation>')"
                             }
                         ]
                     }
