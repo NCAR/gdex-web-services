@@ -85,6 +85,36 @@ class TransformRequest(BaseModel):
     it once, after the whole chain finishes (or fails). It is never written
     into the HPC payload.
     """
+    # Default example shown (and prefilled by "Try it out") in the OpenAPI docs:
+    # the most common chain, create an exchange directory, then copy into it.
+    # copy_files' target is relative to the exchange root, so it names the
+    # directory the first task created.
+    model_config = ConfigDict(json_schema_extra={
+        "examples": [
+            {
+                "ChainTasks": [
+                    {
+                        "Files": [],
+                        "Commands": [
+                            {"command": "create_exchange_dir", "username": "jdoe", "dirname": "d999999"}
+                        ]
+                    },
+                    {
+                        "Files": [],
+                        "Commands": [
+                            {
+                                "command": "copy_files",
+                                "source": "/glade/derecho/scratch/jdoe/run1",
+                                "target": "d999999"
+                            }
+                        ]
+                    }
+                ],
+                "CallbackUrl": "https://gdex.ucar.edu/submitportal/gdex-services-event/"
+            }
+        ]
+    })
+
     chain_tasks: List[ChainTask] = Field(alias="ChainTasks", min_length=1)
     callback_url: Optional[str] = Field(default=None, alias="CallbackUrl")
 

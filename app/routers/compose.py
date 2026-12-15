@@ -337,25 +337,28 @@ def post_transform(
              "CallbackUrl": ""
            }'
 
-    JSON payload example for the request:
+    JSON payload example for the most common request: create an exchange
+    directory for an HPC user, then copy a file or directory into it.
+    copy_files' "target" is relative to the exchange root, so it names the
+    directory the first task created. If the first task fails (e.g. the
+    directory already exists), the copy does not run.
     ```json
     {
         "ChainTasks": [
             {
-                "Files": ["Web-services/test.nc"],
+                "Files": [],
                 "Commands": [
-                    {
-                        "command": "add_global_meta",
-                        "global-attr-name": "gdex_dsid",
-                        "global-attr-value": "d99ext9",
-                        "debug": true
-                    }
+                    {"command": "create_exchange_dir", "username": "jdoe", "dirname": "d999999"}
                 ]
             },
             {
                 "Files": [],
                 "Commands": [
-                    {"command": "create_exchange_dir", "username": "jdoe", "dirname": "d999999"}
+                    {
+                        "command": "copy_files",
+                        "source": "/glade/derecho/scratch/jdoe/run1",
+                        "target": "d999999"
+                    }
                 ]
             }
         ],
