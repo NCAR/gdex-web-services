@@ -125,6 +125,7 @@ def create_boreas_artifacts(self, request_dict: dict, external_job_id: str) -> d
     try:
         #generate payload url first to put in the PBS script
         payload_url = create_transform_payload(request, request_id=external_job_id)
+        # if other pbs script parameters are needed, they can be added here
         pbs_url = create_pbs_script(payload_url, request_id=external_job_id, walltime=request.chain_walltime)
     except Exception as exc:
         raise self.retry(exc=exc) # handle exception and retry
