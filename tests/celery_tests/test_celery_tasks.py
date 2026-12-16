@@ -72,7 +72,15 @@ class TestBuildAndUploadArtifacts:
         assert len(request.chain_tasks) == 1
         assert request.chain_tasks[0].files == ["Web-services/test.nc"]
         assert request.chain_tasks[0].commands[0].model_dump()["global-attr-name"] == "gdex_dsid"
-        pbs.assert_called_once_with("https://b/payload.json", request_id="rid")
+        # no ChainWallTime in the request: the 48h default reaches the PBS script
+        pbs.assert_called_once_with("https://b/payload.json", request_id="rid", walltime="48:00:00")
+
+    def test_request_walltime_reaches_pbs_script(self):
+        with patch.object(transform_tasks, "create_transform_payload", return_value="https://b/payload.json"), \
+             patch.object(transform_tasks, "create_pbs_script", return_value="https://b/x.pbs") as pbs:
+            transform_tasks.create_boreas_artifacts.apply(args=[{**REQUEST_DICT, "ChainWallTime": "02:30:00"}, "rid"]).get()
+
+        assert pbs.call_args.kwargs["walltime"] == "02:30:00"
 
 
 class TestSubmitDscheckDownload:

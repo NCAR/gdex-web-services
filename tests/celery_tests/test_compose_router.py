@@ -40,7 +40,7 @@ def mock_pipeline(tmp_path):
         {"command": "pbs", "time_of_process": "t", "level": "INFO", "process_message": "PBS job completed"}
     ) + "\n")
 
-    def fake_pbs(payload_url, request_id):
+    def fake_pbs(payload_url, request_id, walltime=None):
         return f"https://b/transform.{request_id}.pbs"
 
     with patch.object(compose.uuid, "uuid4", return_value=request_id), \
@@ -142,6 +142,12 @@ class TestPostTransform:
     def test_old_top_level_format_is_rejected(self, mock_pipeline):
         old = {"Files": ["Web-services/test.nc"], "Commands": [{"command": "add_global_meta"}]}
         resp = client.post("/compose/transform", json=old)
+        assert resp.status_code == 422
+        mock_pipeline["db"].pgadd.assert_not_called()
+
+    @pytest.mark.parametrize("walltime", ["1:00", "00:00:00", "01:60:00", "01:00:00\n#PBS -q other", 5])
+    def test_bad_walltime_is_rejected(self, mock_pipeline, walltime):
+        resp = client.post("/compose/transform", json={**PAYLOAD, "ChainWallTime": walltime})
         assert resp.status_code == 422
         mock_pipeline["db"].pgadd.assert_not_called()
 

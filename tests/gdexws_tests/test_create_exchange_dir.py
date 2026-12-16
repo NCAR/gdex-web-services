@@ -103,7 +103,7 @@ class TestCreate:
         assert result == os.path.join(os.path.realpath(exchange), "proj")
         run.assert_not_called()
         assert log.call_args.args[1] == "WARNING"
-        assert f"ACL not added for user '{USER}'" in log.call_args.args[2]
+        assert f"ACL added for user '{USER}' not performed" in log.call_args.args[2]
         assert stat.S_IMODE(os.stat(path).st_mode) == 0o755
 
     def test_existing_symlink_to_dir_fails_and_is_untouched(self, exchange, tmp_path):
@@ -135,7 +135,7 @@ class TestCreate:
             create_exchange_dir(USER, "proj", exchange_dir=exchange)
         run.assert_not_called()
         assert log.call_args.args[1] == "WARNING"
-        assert f"ACL not added for user '{USER}'" in log.call_args.args[2]
+        assert f"ACL added for user '{USER}' not performed" in log.call_args.args[2]
 
     def test_file_created_after_check_fails(self, exchange):
         """Another process makes a file (not a dir) between the lexists check and mkdir."""
