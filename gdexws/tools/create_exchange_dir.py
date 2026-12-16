@@ -210,7 +210,7 @@ def _warn_exists(target, username):
         raise ExchangeDirError(f"'{target}' already exists and is not a directory")
 
     service_log(COMMAND_NAME, "WARNING",
-                f"Directory already exists, skipped creation; ACL not added for user '{username}'",
+                f"Directory already exists, skipped creation; ACL added for user '{username}' not performed",
                 path=target, username=username)
     return target
 
