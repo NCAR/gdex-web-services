@@ -12,8 +12,16 @@ from app.tasks import transform_tasks
 client = TestClient(app)
 
 PAYLOAD = {
-    "Files": ["Web-services/test.nc"],
-    "Commands": [{"command": "add_global_meta", "global-attr-name": "gdex_dsid", "global-attr-value": "d99ext9"}],
+    "ChainTasks": [
+        {
+            "Files": ["Web-services/test.nc"],
+            "Commands": [{"command": "add_global_meta", "global-attr-name": "gdex_dsid", "global-attr-value": "d99ext9"}],
+        },
+        {
+            "Files": [],
+            "Commands": [{"command": "create_exchange_dir", "username": "jdoe", "dirname": "d999999"}],
+        },
+    ],
 }
 
 
@@ -106,6 +114,36 @@ class TestPostTransform:
         assert resp.json() == err
         transform.assert_not_called()
         mock_pipeline["notify"].assert_not_called()
+
+    def test_files_of_every_chain_task_are_path_checked(self, mock_pipeline):
+        payload = {"ChainTasks": [
+            {"Files": ["Web-services/a.nc"], "Commands": [{"command": "x"}]},
+            {"Files": ["Web-services/b.nc"], "Commands": [{"command": "y"}]},
+        ]}
+        with patch.object(compose, "relpath_validate", return_value=True) as check:
+            resp = client.post("/compose/transform", json=payload)
+        assert resp.status_code == 200
+        check.assert_called_once_with(["Web-services/a.nc", "Web-services/b.nc"])
+
+    def test_traversal_in_later_chain_task_is_rejected(self, mock_pipeline):
+        payload = {"ChainTasks": [
+            {"Files": ["Web-services/a.nc"], "Commands": [{"command": "x"}]},
+            {"Files": ["../etc/passwd"], "Commands": [{"command": "y"}]},
+        ]}
+        resp = client.post("/compose/transform", json=payload)
+        assert resp.status_code == 422
+        mock_pipeline["db"].pgadd.assert_not_called()
+
+    def test_empty_chain_tasks_is_rejected(self, mock_pipeline):
+        resp = client.post("/compose/transform", json={"ChainTasks": []})
+        assert resp.status_code == 422
+        mock_pipeline["db"].pgadd.assert_not_called()
+
+    def test_old_top_level_format_is_rejected(self, mock_pipeline):
+        old = {"Files": ["Web-services/test.nc"], "Commands": [{"command": "add_global_meta"}]}
+        resp = client.post("/compose/transform", json=old)
+        assert resp.status_code == 422
+        mock_pipeline["db"].pgadd.assert_not_called()
 
     def test_broker_down_returns_503(self):
         with patch.object(compose, "celery_transform", side_effect=ConnectionError("redis down")):

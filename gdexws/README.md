@@ -54,7 +54,7 @@ source /glade/u/home/gdexdata/gdexwsenv/bin/activate.csh    # csh/tcsh
 /glade/u/home/gdexdata/gdexwsenv/bin/python -m pip install "gdexws[hpc]>=0.1.1"
 ```
 
-### 3. Install the setuid wrappers
+### 3. Install the setuid wrappers (once per environment)
 
 These let specialists run tools such as `gdexcp` as `gdexdata`, so copied files get the right owner and permissions.
 
@@ -62,9 +62,11 @@ These let specialists run tools such as `gdexcp` as `gdexdata`, so copied files 
 
 ```bash
 pywrapper-install -c                              # compile pywrapper (owned by gdexdata, setuid, mode 4750)
-pywrapper-install --pgstart --username gdexdata   # create pgstart_gdexdata (if in the env this has never been run before)
+pywrapper-install --pgstart --username gdexdata   # create pgstart_gdexdata
 pywrapper-install -l all                          # create the dsarch/gdexcp... symlinks through pgstart_gdexdata
 ```
+
+`-c` and `--pgstart` are needed only once, when the environment is first set up. Don't repeat them when adding or upgrading packages; see [Adding or upgrading a package](#adding-or-upgrading-a-package).
 
 ### Daily automatic upgrade (gdexws only)
 
@@ -91,13 +93,32 @@ Leaving out `[hpc]` and keeping pip's default upgrade strategy (`only-if-needed`
 When the other packages (`rda-python-*`) need upgrading, run as `gdexdata` (`sudo -iu gdexdata`):
 
 ```bash
-# 1. Upgrade gdexws and every dependency (eager, so the rda-python-* packages move to their latest too)
 /glade/u/home/gdexdata/gdexwsenv/bin/python -m pip install --upgrade --upgrade-strategy eager "gdexws[hpc]>=0.1.1"
-
-# 2. Rebuild the setuid wrappers (no sudo needed again)
-/glade/u/home/gdexdata/gdexwsenv/bin/pywrapper-install -u       # recompile pywrapper and reinstall all pgstart_USER binaries
-/glade/u/home/gdexdata/gdexwsenv/bin/pywrapper-install -l all   # link any "new" setuid_* program the upgrade added (if not new rda-python-xxx is installed this is not required)
 ```
+
+`eager` moves every `rda-python-*` package to its latest version too. Then check whether the setuid wrappers need anything, as described in [Adding or upgrading a package](#adding-or-upgrading-a-package).
+
+### Adding or upgrading a package
+
+When you add a package to the environment or upgrade one, `pip install` is usually all that is needed. Run the setuid wrapper commands below only in these cases (as `gdexdata`):
+
+| What changed | Also run | Why |
+|---|---|---|
+| The package brings a new `setuid_*` program (check for a new `setuid_*` file in `/glade/u/home/gdexdata/gdexwsenv/bin/`) | `pywrapper-install -l all` | Links the new program through `pgstart_gdexdata`. Programs already linked are reported as "Already exists". |
+| `rda-python-setuid` itself was upgraded (it shows in pip's "Successfully installed" line) | `pywrapper-install -u` | Rebuilds `pywrapper` and reinstalls every `pgstart_*` copy, including `pgstart_gdexdata`, so they all stay on the same version. |
+| Anything else | nothing | |
+
+```bash
+/glade/u/home/gdexdata/gdexwsenv/bin/pywrapper-install -l all   # only for a new setuid_* program
+/glade/u/home/gdexdata/gdexwsenv/bin/pywrapper-install -u       # only after rda-python-setuid is upgraded
+```
+
+Notes:
+
+- Use `-u`, not `-c`, after upgrading `rda-python-setuid`: `-c` rebuilds only `pywrapper` and leaves the `pgstart_*` copies on the old version.
+- Don't rerun `pywrapper-install --pgstart --username gdexdata`: `pgstart_gdexdata` is installed once per environment, and `-u` keeps it up to date.
+- A package with only plain commands needs no wrapper step. For example, `rda-python-dbms` provides `pgddl`, which has no `setuid_*` entry. `dsarch` already runs as `gdexdata` through `pywrapper`, so the `pgddl` it starts runs as `gdexdata` too; it only has to be in the environment's `bin/`, which `pip install` takes care of.
+- Running `-l all` or `-c` when they aren't needed does no harm; it is just unnecessary.
 
 ## CLI Commands
 

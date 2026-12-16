@@ -12,8 +12,12 @@ from app.tasks.callback_task import CallbackError
 from gdexws.utils.logging import log_format
 
 REQUEST_DICT = {
-    "Files": ["Web-services/test.nc"],
-    "Commands": [{"command": "add_global_meta", "global-attr-name": "gdex_dsid", "global-attr-value": "d99ext9"}],
+    "ChainTasks": [
+        {
+            "Files": ["Web-services/test.nc"],
+            "Commands": [{"command": "add_global_meta", "global-attr-name": "gdex_dsid", "global-attr-value": "d99ext9"}],
+        },
+    ],
     "CallbackUrl": None,
 }
 
@@ -65,8 +69,9 @@ class TestBuildAndUploadArtifacts:
 
         assert result == {"external_job_id": "rid", "payload_url": "https://b/payload.json", "pbs_url": "https://b/x.pbs"}
         request = payload.call_args.args[0]
-        assert request.files == ["Web-services/test.nc"]
-        assert request.commands[0].model_dump()["global-attr-name"] == "gdex_dsid"
+        assert len(request.chain_tasks) == 1
+        assert request.chain_tasks[0].files == ["Web-services/test.nc"]
+        assert request.chain_tasks[0].commands[0].model_dump()["global-attr-name"] == "gdex_dsid"
         pbs.assert_called_once_with("https://b/payload.json", request_id="rid")
 
 

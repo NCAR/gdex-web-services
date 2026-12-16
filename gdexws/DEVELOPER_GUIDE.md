@@ -276,18 +276,27 @@ Follow the pattern these tools already use:
 
 ## Making a tool usable from `transform` payloads
 
-`gdexws transform -p payload.json` runs each entry in `Commands` against each entry in
-`Files`, by running `gdexws <command> ...` as a separate process:
+`gdexws transform -p payload.json` runs the entries of `ChainTasks` in order. For each
+one, it runs each entry in its `Commands`, in order, against every entry in its `Files`,
+by running `gdexws <command> ...` as a separate process. A command finishes on all files
+before the next command starts. The first failing command stops the whole chain:
 
 ```json
 {
-  "Files": ["Web-services/test.nc"],
-  "Commands": [
-    {"command": "add_global_meta", "global-attr-name": "gdex_dsid",
-     "global-attr-value": "d123456", "debug": true}
+  "ChainTasks": [
+    {
+      "Files": ["Web-services/test.nc"],
+      "Commands": [
+        {"command": "add_global_meta", "global-attr-name": "gdex_dsid",
+         "global-attr-value": "d123456", "debug": true}
+      ]
+    }
   ]
 }
 ```
+
+A payload in the older format, with `Files` and `Commands` at the top level and no
+`ChainTasks`, still runs as a single ChainTask.
 
 becomes:
 
@@ -315,11 +324,12 @@ Positional arguments are not allowed in any tool (see [`add_arguments`](#add_arg
 ### `-f/--file` is reserved for single-file tools
 
 `-f/--file` has one meaning: **the single file this run of the tool works on.** The API
-server's payload lists those files in `"Files"`, and `transform` fills in `--file` for you:
+server's payload lists those files in a ChainTask's `"Files"`, and `transform` fills in `--file` for you:
 
 - **`"Files"` has entries:** each command runs once per file, with `--file <file>` added.
   `{"Files": ["a.nc", "b.nc"]}` runs `gdexws add-global-meta --file a.nc ...`, then
-  `--file b.nc`.
+  `--file b.nc`, and only then the next command. Don't rely on the order of files within
+  one command: that loop may run files in parallel later.
 - **`"Files"` is empty:** each command runs once, with no `--file`.
 
 So:
@@ -329,7 +339,7 @@ So:
 - Don't use `-f/--file` for anything else, such as a source directory or an output path.
   Use a different name (`copy-files` uses `--source` and `--target`).
 - A tool that doesn't work on a single file (like `copy-files` or `create-exchange-dir`)
-  should not declare `-f/--file`. It is run with an empty `"Files"` list.
+  should not declare `-f/--file`. Put it in a ChainTask with an empty `"Files"` list.
 - Payload users shouldn't put a `"file"` key in a command. Files go in `"Files"`.
 
 `transform` finds `gdexws` through `PATH`, so the venv must be activated (or its `bin/` on

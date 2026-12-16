@@ -2,4 +2,4 @@
 
 from .models import ComplianceRequest, TransformRequest, Command, validate_files
 
-__all__ = ["ComplianceRequest", "TransformRequest", "Command", "validate_files"]
+__all__ = ["ComplianceRequest", "TransformRequest", "ChainTask", "Command", "validate_files"]

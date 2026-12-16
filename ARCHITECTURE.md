@@ -50,12 +50,12 @@ flowchart TD
 
 Walkthrough:
 
-1. **User submits a curation task** as a single JSON request — a list of relative `Files` plus a list of `Commands` (each a `command` name and its parameters), validated against the `TransformRequest` schema.
+1. **Use    r submits a curation task** as a single JSON request — a list of `ChainTasks`, each holding a list of relative `Files` plus a list of `Commands` (each a `command` name and its parameters), and an optional `CallbackUrl` — validated against the `TransformRequest` schema. The whole chain is one job: one `request_id`, one PBS job, one log, and at most one callback when the chain finishes.
 2. **API server receives the request** at `POST /compose/transform` and generates a `request_id` (UUID) used to name every artifact for this job and to name its log file.
 3. **API composes the payload and PBS script**: the request is serialized to a JSON payload and a PBS script is templated around it; both are uploaded to the Boreas object store (S3-compatible), keyed by `request_id`, so the HPC side only ever needs a URL.
 4. **API talks to `dscheck`** (the GDEX job queue, via `rda_python_common`) to schedule two steps on HPC: first a `curl` to download the PBS script, then — as a background task that polls until the script actually exists on disk (avoiding a race) — a `qsub` to submit it. Everything up to this point runs on the API server; the response returned to the user carries the `cindex`/`request_id` needed to poll status.
 5. **HPC executes the job**: once `dscheck` runs the queued `qsub`, PBS starts the job, which activates the `gdexws` virtualenv already installed on HPC and runs `gdexws transform -p <payload_url>`, reading the payload directly from its Boreas URL — no shared filesystem hand-off is needed between the API server and HPC.
-6. **`transform` runs the payload serially**: for each file, for each command (in the order given), it shells out to the corresponding `gdexws` CLI tool. Any non-zero exit aborts the job. Every step — including PBS shell start/end markers — is appended as one JSON line to `{request_id}.gdexws.jsonl` on the shared `/glade` campaign store, which `GET /compose/log/{request_id}` reads back to report job progress to the user. `GET /compose/status/{cindex}` reports the separate, queue-level `dscheck` record status (queued/running/etc.) and does not read this file.
+6. **`transform` runs the payload serially**: for each ChainTask (in order), for each of its commands (in the order given), for each of its files, it shells out to the corresponding `gdexws` CLI tool. Any non-zero exit aborts the job, so later ChainTasks do not run. Every step — including PBS shell start/end markers — is appended as one JSON line to `{request_id}.gdexws.jsonl` on the shared `/glade` campaign store, which `GET /compose/log/{request_id}` reads back to report job progress to the user. `GET /compose/status/{cindex}` reports the separate, queue-level `dscheck` record status (queued/running/etc.) and does not read this file.
 
 ## 2. API server (`app/`)
 
@@ -124,7 +124,7 @@ gdexws/
 
 | Layer | Responsibility | Depends on |
 |---|---|---|
-| `composers/` | Orchestration only: read `Files`/`Commands` from the payload, translate each command dict into a CLI invocation, run them in order, stop on first failure. Knows nothing about *what* any individual command does. | `utils/` |
+| `composers/` | Orchestration only: read `ChainTasks` (each with `Files`/`Commands`) from the payload, translate each command dict into a CLI invocation, run them in order, stop on first failure. Knows nothing about *what* any individual command does. | `utils/` |
 | `tools/` | One curation operation per module (e.g. `add_global_meta.py`), each with its own `argparse` CLI and its own entry point in `pyproject.toml`. Adding a new curation capability means adding a new file here, not touching the composer. | `utils/` |
 | `utils/` | Shared, low-level helpers with no orchestration or curation logic of their own: payload loading (`parse_payload.py`), path safety (`file_validation.py`), and the structured JSONL log format (`logging.py`) every command/composer writes through. | — |
 

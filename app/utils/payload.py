@@ -10,8 +10,16 @@ _BUCKET = "gdex-services"
 _PAYLOAD_PREFIX = "services_tmp/payloads"
 
 
-def _serialize_transform_request(request: TransformRequest) -> Dict[str, Any]:
-    """Convert TransformRequest to JSON-serializable payload format.
+def _transform_request_to_payload(request: TransformRequest) -> Dict[str, Any]:
+    """Turn a TransformRequest (Pydantic object) into the payload dict for the HPC side.
+
+    The output differs from the model in
+    two ways:
+
+    - Keys are renamed to the PascalCase wire format the HPC side expects
+      ("ChainTasks", "Files", "Commands"). Command entries keep their own keys
+      as sent.
+    - CallbackUrl is dropped on purpose; the HPC side never needs it.
 
     Parameters
     ----------
@@ -21,12 +29,16 @@ def _serialize_transform_request(request: TransformRequest) -> Dict[str, Any]:
     Returns
     -------
     dict
-        JSON-serializable dictionary with "Files" and "Commands" keys.
+        JSON-serializable dictionary with a "ChainTasks" key: a list of
+        {"Files": [...], "Commands": [...]} entries.
     """
-    return {
-        "Files": request.files,
-        "Commands": [cmd.model_dump() for cmd in request.commands]
-    }
+    chain_tasks = []
+    for task in request.chain_tasks:
+        commands = []
+        for cmd in task.commands:
+            commands.append(cmd.model_dump())
+        chain_tasks.append({"Files": task.files, "Commands": commands})
+    return {"ChainTasks": chain_tasks}
 
 
 def _upload_payload(
@@ -86,5 +98,5 @@ def create_transform_payload(
         Public HTTPS URL to the uploaded payload.
     """
     filename = f"transform.payload.{request_id}.json"
-    payload_dict = _serialize_transform_request(request)
+    payload_dict = _transform_request_to_payload(request)
     return _upload_payload(payload_dict, filename=filename, prefix=prefix)
