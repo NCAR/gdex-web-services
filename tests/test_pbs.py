@@ -7,6 +7,7 @@ import subprocess
 
 import pytest
 
+from app.utils.job_log import job_log_url
 from app.utils.pbs import _generate_pbs_script
 
 JSONL_DIR = "/glade/campaign/collections/gdex/data/exchange/Web-services/"
@@ -59,6 +60,17 @@ class TestPbsScript:
         assert messages.index("PBS job running") < next(
             i for i, e in enumerate(entries) if e["command"] == "transform")
         assert messages[-1] == "PBS job completed"
+
+    def test_logs_boreas_log_location_after_jsonl_location(self, tmp_path):
+        entries = _run_script(tmp_path, {"PBS_JOBID": "1234567.desched1"})
+        messages = [e.get("process_message") for e in entries]
+
+        jsonl_idx = next(i for i, m in enumerate(messages) if m.startswith("jsonl location: "))
+        boreas = entries[jsonl_idx + 1]
+        assert boreas["command"] == "pbs"
+        assert boreas["level"] == "INFO"
+        # same URL watch_job uploads the log to
+        assert boreas["process_message"] == f"boreas log location: {job_log_url('transform', 'rid')}"
 
     def test_missing_jobid_still_writes_valid_json(self, tmp_path):
         env = {"PBS_JOBID": ""}

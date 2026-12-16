@@ -60,6 +60,20 @@ def log_format(command_name: str, level: str, process_message: str, **kwargs) ->
     return log_dict
 
 
+def _job_log_key(endpoint: str, external_job_id: str, prefix: str = _LOG_PREFIX) -> str:
+    """S3 key of a job's log: <prefix>/<endpoint>.<external_job_id>.jsonl"""
+    return f"{prefix}/{endpoint.strip('/').replace('-', '_')}.{external_job_id}.jsonl"
+
+
+def job_log_url(endpoint: str, external_job_id: str, prefix: str = _LOG_PREFIX) -> str:
+    """Public HTTPS URL that upload_job_log writes the job's log to.
+
+    Known before anything is uploaded, so it can be reported up front (the PBS
+    script logs it); the object exists once the first upload has happened.
+    """
+    return f"{_OBJECT_STORE_ENDPOINT}/{_BUCKET}/{_job_log_key(endpoint, external_job_id, prefix)}"
+
+
 def upload_job_log(endpoint: str, external_job_id: str, json_lines: List[Dict[str, Any]], prefix: str = _LOG_PREFIX) -> str:
     """Upload a job's log lines to Boreas as JSONL, replacing any earlier upload.
 
@@ -88,7 +102,7 @@ def upload_job_log(endpoint: str, external_job_id: str, json_lines: List[Dict[st
         https://boreas.hpc.ucar.edu/gdex-services/services_tmp/logs/check_data.<external_job_id>.jsonl
     """
     # create the S3 key for the log file
-    key = f"{prefix}/{endpoint.strip('/').replace('-', '_')}.{external_job_id}.jsonl"
+    key = _job_log_key(endpoint, external_job_id, prefix)
     # turn list of jsons to jsonl
     body = "".join(json.dumps(jline) + "\n" for jline in json_lines)
     # put object
@@ -99,4 +113,4 @@ def upload_job_log(endpoint: str, external_job_id: str, json_lines: List[Dict[st
         ContentType="application/x-ndjson",
         ACL="public-read",
     )
-    return f"{_OBJECT_STORE_ENDPOINT}/{_BUCKET}/{key}"
+    return job_log_url(endpoint, external_job_id, prefix)
