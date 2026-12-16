@@ -31,6 +31,13 @@ webapp:
   # contain the keys access_key_id and secret_key.
   objectStore:
     secretName: boreas
+  # Existing secret (created out-of-band via kubectl, not managed by this chart)
+  # with the PBS GraphQL WebAPI token, exposed as WEBAPI_TOKEN and read by
+  # app/utils/pbs_job_status.py read_token.
+  pbsWebapi:
+    existingSecret:
+      name: pbs-webapi-token  # reference existing secret named pbs-webapi-token
+      key: token              # the key inside that secret
   # Existing secret (not managed by this chart) with the shared secret sent in
   # the X-GDEX-Services-Secret header of portal callbacks. Only the Celery
   # worker reads it (notify_callback runs there).

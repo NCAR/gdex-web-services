@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""Check a PBS job through the GraphQL WebAPI.
+
+Command line:
+    ./pbs_job_status.py 6432551.casper-pbs            # prints one PBS state letter: Q, H, R or F
+    ./pbs_job_status.py 6432551                       # ".casper-pbs" is added for you
+    ./pbs_job_status.py 6432551 --full-report         # prints the full status / detail / resources report
+
+As a function (for example inside an API server):
+    from app.utils.pbs_job_status import get_job_state, JobNotFound, PBSError
+
+    letter = get_job_state("6432551.casper-pbs")      # -> "R"
+
+State letters (the same letters PBS shows in the qstat "S" column):
+    Q  queued          H  held          R  running          F  finished
+    UNKNOWN            the signals disagree, so no letter is guessed
+
+The token is read from casper.token in the same folder as this script, or from the
+WEBAPI_TOKEN environment variable if the file is missing. You can also pass token=... directly.
+Needs only the Python 3 standard library.
+"""
+import argparse
+import json
+import os
+import re
+import ssl
+import sys
+import urllib.error
+import urllib.request
+from datetime import datetime
+
+DEFAULT_HOST = "https://casper-pbs.hpc.ucar.edu:8080/graphql"
+DEFAULT_SUFFIX = "casper-pbs"
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# Fields confirmed on this server
+STATUS_FIELDS = "jobId comment holdType startTime endTime status { state exitStatus }"
+FULL_FIELDS = (
+    "jobId name owner accountingId queue { name } "
+    "submitHost workDir outputPath errorPath joinFiles keepFiles holdType comment "
+    "submitTime startTime endTime status { state exitStatus }"
+)
+
+
+# ---------- Errors (raised, never sys.exit, so an API server can handle them) ----------
+class PBSError(Exception):
+    """Could not talk to PBS, or PBS/GraphQL rejected the request."""
+
+
+class JobNotFound(PBSError):
+    """PBS has no record of the job (wrong ID, or purged from history)."""
+
+
+# ---------- Input helpers ----------
+def normalize_job_id(job_id, suffix=DEFAULT_SUFFIX):
+    """PBS job IDs look like <number>.<server>; add the server part if missing."""
+    job_id = str(job_id).strip()
+    if "." not in job_id:
+        job_id = "%s.%s" % (job_id, suffix)
+    # The ID is placed inside a GraphQL string, so only allow safe characters
+    if not re.fullmatch(r"[A-Za-z0-9._\[\]-]+", job_id):
+        raise ValueError("Invalid job ID: %s" % job_id)
+    return job_id
+
+
+def read_token(token_file=None):
+    token_file = token_file or os.path.join(SCRIPT_DIR, "casper.token")
+    if os.path.isfile(token_file):
+        with open(token_file) as f:
+            return "".join(f.read().split())  # strip newline and stray spaces
+    if os.environ.get("WEBAPI_TOKEN"):
+        return os.environ["WEBAPI_TOKEN"].strip()
+    raise PBSError("Token file not found: %s (and WEBAPI_TOKEN is not set)" % token_file)
+
+
+# ---------- Talking to the server ----------
+def gql(host, token, query, verify_tls=False):
+    """POST one GraphQL query and return the parsed JSON."""
+    body = json.dumps({"query": query}).encode()
+    req = urllib.request.Request(
+        host,
+        data=body,
+        headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+    )
+    ctx = None
+    if host.startswith("https") and not verify_tls:
+        ctx = ssl._create_unverified_context()  # same as curl -k
+    try:
+        with urllib.request.urlopen(req, context=ctx, timeout=30) as r:
+            raw = r.read().decode()
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode()
+    except Exception as e:
+        raise PBSError("Could not reach the server: %s" % e)
+    try:
+        return json.loads(raw)
+    except ValueError:
+        raise PBSError("Server did not return valid JSON: %s" % raw[:300])
+
+
+def job_query(job_id, selection):
+    # withHistoryJobs lets us find jobs that already finished
+    return (
+        "{ jobs(filter: { jobIds: [%s], withHistoryJobs: true }) "
+        "{ edges { node { %s } } } }" % (json.dumps(job_id), selection)
+    )
+
+
+def fetch_job_node(job_id, selection, host, token, verify_tls):
+    """Return the job's fields, or raise JobNotFound / PBSError."""
+    resp = gql(host, token, job_query(job_id, selection), verify_tls)
+    if "errors" in resp:
+        raise PBSError("GraphQL rejected the request: " + json.dumps(resp["errors"]))
+    edges = (((resp.get("data") or {}).get("jobs")) or {}).get("edges") or []
+    if not edges:
+        raise JobNotFound("Job %s not found (wrong ID, or purged from PBS history)." % job_id)
+    return edges[0]["node"]
+
+
+# ---------- Deciding the state ----------
+def has_time(v):
+    """This server returns 0 (not null) for a time that has not happened yet."""
+    return v not in (None, "", 0, "0")
+
+
+def classify(node):
+    """Return {"letter", "summary", "finished", "exit_status"} for a job.
+
+    Evidence from this server:
+      - running job:  state 7, startTime set, endTime 0, exitStatus 0 (placeholder), no "finished" in comment
+      - finished job: state 10, comment ends with "and finished"
+    The summary text is derived, not an official PBS name.
+    """
+    status = node.get("status") or {}
+    state = status.get("state")
+    comment = (node.get("comment") or "").lower()
+    ended = has_time(node.get("endTime")) or "finished" in comment
+    started = has_time(node.get("startTime"))
+
+    if state == 7 and ended:
+        return {"letter": "UNKNOWN", "summary": "Unknown (state 7 but end signals present)",
+                "finished": False, "exit_status": None}
+    if ended or state == 10:
+        code = status.get("exitStatus")
+        text = "Finished OK" if code == 0 else "Finished with error (exit %s)" % show(code)
+        return {"letter": "F", "summary": text, "finished": True, "exit_status": code}
+    if node.get("holdType"):
+        return {"letter": "H", "summary": "Held (%s)" % node["holdType"],
+                "finished": False, "exit_status": None}
+    if started or state == 7:
+        return {"letter": "R", "summary": "Running", "finished": False, "exit_status": None}
+    return {"letter": "Q", "summary": "Queued", "finished": False, "exit_status": None}
+
+
+# ---------- Public function for an API server ----------
+def get_job_state(job_id, host=None, token=None, verify_tls=False, suffix=DEFAULT_SUFFIX):
+    """Return the PBS state letter for a job: "Q", "H", "R", "F" (or "UNKNOWN").
+
+    Raises JobNotFound if PBS has no record of the job, PBSError for connection or
+    GraphQL problems, and ValueError for a job ID with unsafe characters.
+    """
+    job_id = normalize_job_id(job_id, suffix)
+    host = host or os.environ.get("PBS_WEBAPI_URL", DEFAULT_HOST)
+    token = token or read_token()
+    node = fetch_job_node(job_id, STATUS_FIELDS, host, token, verify_tls)
+    return classify(node)["letter"]
+
+
+# ---------- Formatting for the full report ----------
+def fmt_time(v):
+    if not has_time(v):
+        return "-"
+    try:
+        n = float(v)
+        if n > 1e14:      # microseconds (what this server returns)
+            n /= 1e6
+        elif n > 1e11:    # milliseconds
+            n /= 1e3
+        return datetime.fromtimestamp(n).strftime("%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError, OSError, OverflowError):
+        return str(v)
+
+
+def fmt_walltime(sec):
+    if sec is None:
+        return "-"
+    sec = int(sec)
+    return "%d:%02d:%02d" % (sec // 3600, sec % 3600 // 60, sec % 60)
+
+
+def fmt_mem(kb):
+    if kb is None:
+        return "-"
+    kb = int(kb)
+    return "%.2f GB (%d KB)" % (kb / 1048576, kb)
+
+
+def show(v):
+    return "-" if v in (None, "") else str(v)
+
+
+def build_full_report(job_id, host=None, token=None, verify_tls=False, suffix=DEFAULT_SUFFIX):
+    """Return the full status / detail / resources report as text."""
+    job_id = normalize_job_id(job_id, suffix)
+    host = host or os.environ.get("PBS_WEBAPI_URL", DEFAULT_HOST)
+    token = token or read_token()
+
+    node = fetch_job_node(job_id, FULL_FIELDS, host, token, verify_tls)
+    info = classify(node)
+    status = node.get("status") or {}
+    comment = node.get("comment") or ""
+
+    lines = []
+
+    def row(label, value):
+        lines.append("  %-18s%s" % (label, value))
+
+    def header(title):
+        lines.extend(["", title, "-" * 64])
+
+    header("JOB STATUS  " + node.get("jobId", job_id))
+    row("State letter", info["letter"])
+    row("Summary", info["summary"])
+    row("State code", show(status.get("state")))
+    # exitStatus is a placeholder 0 until the job ends, so only show it when finished
+    row("Exit status", show(info["exit_status"]) if info["finished"] else "- (not finished yet)")
+    row("Hold type", show(node.get("holdType")))
+    row("PBS comment", show(comment))
+    row("Submitted", fmt_time(node.get("submitTime")))
+    row("Started", fmt_time(node.get("startTime")))
+    row("Ended", fmt_time(node.get("endTime")))
+
+    header("JOB DETAIL")
+    row("Name", show(node.get("name")))
+    row("Owner", show(node.get("owner")))
+    row("Account", show(node.get("accountingId")))
+    row("Queue", show((node.get("queue") or {}).get("name")))
+    row("Submit host", show(node.get("submitHost")))
+    row("Work dir", show(node.get("workDir")))
+    row("Output path", show(node.get("outputPath")))
+    row("Error path", show(node.get("errorPath")))
+    row("Join out/err", show(node.get("joinFiles")))
+    row("Keep files", show(node.get("keepFiles")))
+
+    # Resource sections are optional: a failure here never hides the sections above
+    header("RESOURCES")
+    try:
+        used = fetch_job_node(job_id, "resourcesUsed { jobResources { wallClockTime } }",
+                              host, token, verify_tls)
+        wt = (((used.get("resourcesUsed") or {}).get("jobResources")) or {}).get("wallClockTime")
+        row("Walltime used", fmt_walltime(wt))
+    except PBSError:
+        row("Walltime used", "(not available)")
+    try:
+        req = fetch_job_node(job_id, "resourcesRequested { jobResources { slots physicalMemory wallClockTime } }",
+                             host, token, verify_tls)
+        jr = ((req.get("resourcesRequested") or {}).get("jobResources")) or {}
+        row("CPUs requested", show(jr.get("slots")))
+        row("Memory requested", fmt_mem(jr.get("physicalMemory")))
+        row("Walltime req.", fmt_walltime(jr.get("wallClockTime")))
+    except PBSError:
+        row("Requested", "(not available)")
+
+    lines.append("")
+    return "\n".join(lines)
+
+
+# ---------- Command line ----------
+def main():
+    parser = argparse.ArgumentParser(
+        description="Print the PBS state letter (Q, H, R, F) of a job via the GraphQL WebAPI.")
+    parser.add_argument("job_id", help="PBS job ID, e.g. 6432551.casper-pbs (or just 6432551)")
+    parser.add_argument("--full-report", action="store_true",
+                        help="print the full status, detail and resources report instead of just the letter")
+    parser.add_argument("--host", default=os.environ.get("PBS_WEBAPI_URL", DEFAULT_HOST), help="GraphQL endpoint URL")
+    parser.add_argument("--token-file", default=os.path.join(SCRIPT_DIR, "casper.token"))
+    parser.add_argument("--suffix", default=os.environ.get("PBS_SERVER_SUFFIX", DEFAULT_SUFFIX),
+                        help="server part added when the job ID has no dot")
+    parser.add_argument("--verify-tls", action="store_true", help="verify the server certificate (off by default)")
+    args = parser.parse_args()
+
+    try:
+        token = read_token(args.token_file)
+        if args.full_report:
+            print(build_full_report(args.job_id, args.host, token, args.verify_tls, args.suffix))
+        else:
+            print(get_job_state(args.job_id, args.host, token, args.verify_tls, args.suffix))
+    except JobNotFound as e:
+        print(e, file=sys.stderr)
+        sys.exit(1)
+    except (PBSError, ValueError) as e:
+        print("Error: %s" % e, file=sys.stderr)
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()
