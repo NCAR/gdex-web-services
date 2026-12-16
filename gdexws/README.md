@@ -142,7 +142,7 @@ Create a directory directly under `/glade/campaign/collections/gdex/data/exchang
 gdexws create-exchange-dir --username <username> --dirname <dirname>
 ```
 
-The directory name must be a single path component (`[A-Za-z0-9._-]`, starting with a letter or digit), the user must exist on the machine (and not be uid 0), and the command fails if the directory already exists. If the ACL cannot be applied and verified, the new directory is removed.
+The directory name must be a single path component (`[A-Za-z0-9._-]`, starting with a letter or digit), the user must exist on the machine (and not be uid 0), and if the directory already exists the command logs a WARNING, changes nothing (no ACL is granted) and exits 0. If the name exists as anything other than a real directory (a file, or a symlink even to a directory), the command fails. If the ACL cannot be applied and verified, the new directory is removed.
 
 ## Development
 
