@@ -76,6 +76,8 @@ time_iso=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
 echo '{{"command": "pbs", "time_of_process": "'$time_iso'", "level": "INFO", "process_message": "PBS job started"}}' >> "$output_jsonl"
 echo '{{"command": "pbs", "time_of_process": "'$time_iso'", "level": "INFO", "process_message": "This is the jsonl with REQUEST_ID:'$REQUEST_ID'"}}' >> "$output_jsonl"
 echo '{{"command": "pbs", "time_of_process": "'$time_iso'", "level": "INFO", "process_message": "jsonl location: '$output_jsonl'"}}' >> "$output_jsonl"
+# PBS job id and execution host: only known once the job is running
+echo '{{"command": "pbs", "time_of_process": "'$time_iso'", "level": "INFO", "process_message": "PBS job running", "pbs_jobid": "'"$PBS_JOBID"'", "hostname": "'"$(hostname)"'"}}' >> "$output_jsonl"
 
 # Execute transform (the payload can be Boreas link)
 gdexws transform -p "$PAYLOAD" >> "$output_jsonl"

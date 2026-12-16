@@ -43,7 +43,7 @@ def netcdf_file(tmp_path):
 class TestVisualize:
     def test_default_variable_is_first_data_var(self, netcdf_file):
         mock_client = _mock_s3_client()
-        with patch("app.routers.generators._s3_client", return_value=mock_client):
+        with patch("app.routers.generators.s3_client", return_value=mock_client):
             resp = client.post(f"/generators/visualize?path={netcdf_file}")
 
         assert resp.status_code == 200
@@ -52,7 +52,7 @@ class TestVisualize:
         assert body["bucket"] == "gdex-services"
         assert body["key"].startswith("services_tmp/")
         assert body["key"].endswith(".png")
-        assert body["location"] == f"https://boreas.ucar.edu/gdex-services/{body['key']}"
+        assert body["location"] == f"https://boreas.hpc.ucar.edu/gdex-services/{body['key']}"
 
         mock_client.put_object.assert_called_once()
         _, kwargs = mock_client.put_object.call_args
@@ -63,14 +63,14 @@ class TestVisualize:
 
     def test_explicit_variable(self, netcdf_file):
         mock_client = _mock_s3_client()
-        with patch("app.routers.generators._s3_client", return_value=mock_client):
+        with patch("app.routers.generators.s3_client", return_value=mock_client):
             resp = client.post(f"/generators/visualize?path={netcdf_file}&variable=pressure")
 
         assert resp.status_code == 200
         assert resp.json()["variable"] == "pressure"
 
     def test_unknown_variable_returns_400(self, netcdf_file):
-        with patch("app.routers.generators._s3_client", return_value=_mock_s3_client()):
+        with patch("app.routers.generators.s3_client", return_value=_mock_s3_client()):
             resp = client.post(f"/generators/visualize?path={netcdf_file}&variable=nope")
 
         assert resp.status_code == 400
@@ -81,7 +81,7 @@ class TestVisualize:
         path = tmp_path / "coords_only.nc"
         ds.to_netcdf(path)
 
-        with patch("app.routers.generators._s3_client", return_value=_mock_s3_client()):
+        with patch("app.routers.generators.s3_client", return_value=_mock_s3_client()):
             resp = client.post(f"/generators/visualize?path={path}")
 
         assert resp.status_code == 400
@@ -97,7 +97,7 @@ class TestVisualize:
         path = tmp_path / "not_netcdf.txt"
         path.write_text("hello world")
 
-        with patch("app.routers.generators._s3_client", return_value=_mock_s3_client()):
+        with patch("app.routers.generators.s3_client", return_value=_mock_s3_client()):
             resp = client.post(f"/generators/visualize?path={path}")
 
         assert resp.status_code == 500
@@ -163,7 +163,7 @@ class TestPathRestriction:
         # allow_tmp_path_as_root scopes the allowed root to tmp_path; anything
         # outside it (like the real default /glade/ restriction in prod) must
         # be rejected before the file is ever opened.
-        with patch("app.routers.generators._s3_client", return_value=_mock_s3_client()):
+        with patch("app.routers.generators.s3_client", return_value=_mock_s3_client()):
             resp = client.post(f"/generators/visualize?path={netcdf_file.parent.parent}")
 
         assert resp.status_code == 403

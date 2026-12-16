@@ -340,8 +340,10 @@ def post_transform(
     JSON payload example for the most common request: create an exchange
     directory for an HPC user, then copy a file or directory into it.
     copy_files' "target" is relative to the exchange root, so it names the
-    directory the first task created. If the first task fails (e.g. the
-    directory already exists), the copy does not run.
+    directory the first task created. If the directory already exists, the
+    first task logs a WARNING and leaves it unchanged (no ACL is granted), and
+    the copy still runs. If the first task fails (e.g. an unknown username),
+    the copy does not run.
     ```json
     {
         "ChainTasks": [

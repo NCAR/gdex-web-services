@@ -163,7 +163,8 @@ def _run_chain_task(task: dict) -> None:
         #     collect return codes instead and fail after the batch (or cancel the rest)
         #   - each child process writes service_log lines to the same stdout (the
         #     PBS job's .jsonl); lines must not interleave mid-line
-        #   - the PBS script requests ncpus=1 and a 5 minute walltime (app/utils/pbs.py);
+        #   - the PBS script requests ncpus=1 (app/utils/pbs.py) and the request's
+        #     ChainWallTime as walltime (default 48:00:00, app/schemas/models.py);
         #     the worker count should match the ncpus requested
         for file_path in files:
             service_log(

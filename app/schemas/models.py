@@ -1,7 +1,8 @@
 """Pydantic models for request/response schemas across all endpoints."""
 
-from typing import Annotated, List, Optional
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field
+import re
+from typing import Annotated, Any, List, Optional
+from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field
 
 
 def validate_files(file_paths: List[str]) -> List[str]:
@@ -28,6 +29,44 @@ def validate_files(file_paths: List[str]) -> List[str]:
         if ".." in file_path:
             raise ValueError(f"Path traversal not allowed: {file_path}")
     return file_paths
+
+## Walltime global variable and validation for PBS scripts
+DEFAULT_CHAIN_WALLTIME = "48:00:00"
+# HH:MM:SS, hours may run past 99 (e.g. 120:00:00). Strict on purpose: the value is
+# written straight into the "#PBS -l walltime=" line of the generated PBS script.
+_WALLTIME_RE = re.compile(r"^\d{1,3}:[0-5]\d:[0-5]\d$")
+
+
+def validate_walltime(value: Any) -> str:
+    """Return a PBS walltime, using DEFAULT_CHAIN_WALLTIME when none is given.
+
+    Parameters
+    ----------
+    value : Any
+        ChainWallTime from the request: "HH:MM:SS", or None / "" / whitespace for the default.
+
+    Returns
+    -------
+    str
+        The walltime string, stripped of surrounding whitespace.
+
+    Raises
+    ------
+    ValueError
+        If the value is not a string in HH:MM:SS form, or is 00:00:00.
+    """
+    if value is None:
+        return DEFAULT_CHAIN_WALLTIME
+    if not isinstance(value, str):
+        raise ValueError(f"ChainWallTime must be a string in HH:MM:SS form, got {value!r}")
+    value = value.strip()
+    if not value:
+        return DEFAULT_CHAIN_WALLTIME
+    if not _WALLTIME_RE.match(value):
+        raise ValueError(f"ChainWallTime must be in HH:MM:SS form, got {value!r}")
+    if set(value) <= {"0", ":"}:
+        raise ValueError("ChainWallTime must be longer than 00:00:00")
+    return value
 
 
 class Command(BaseModel):
@@ -84,6 +123,10 @@ class TransformRequest(BaseModel):
     CallbackUrl is optional. When provided, the final job result is POSTed to
     it once, after the whole chain finishes (or fails). It is never written
     into the HPC payload.
+
+    ChainWallTime is optional: the PBS walltime ("HH:MM:SS") of the job that runs the
+    whole chain. Missing, null or "" means 48:00:00. It goes into the PBS
+    script, not the HPC payload.
     """
     # Default example shown (and prefilled by "Try it out") in the OpenAPI docs:
     # the most common chain, create an exchange directory, then copy into it.
@@ -114,13 +157,18 @@ class TransformRequest(BaseModel):
                         ]
                     }
                 ],
-                "CallbackUrl": "https://gdex.ucar.edu/submitportal/gdex-services-event/"
+                "CallbackUrl": "https://gdex.ucar.edu/submitportal/gdex-services-event/",
+                "ChainWallTime": "48:00:00"
             }
         ]
     })
 
     chain_tasks: List[ChainTask] = Field(alias="ChainTasks", min_length=1)
     callback_url: Optional[str] = Field(default=None, alias="CallbackUrl")
+    # PBS walltime of the transform job (the whole chain runs in one job).
+    # Missing, null or "" means DEFAULT_CHAIN_WALLTIME.
+    chain_walltime: Annotated[str, BeforeValidator(validate_walltime)] = Field(
+        default=DEFAULT_CHAIN_WALLTIME, alias="ChainWallTime", validate_default=True)
 
     def all_files(self) -> List[str]:
         """Return every file path across all ChainTasks, in order."""

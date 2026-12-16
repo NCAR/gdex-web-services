@@ -3,6 +3,7 @@ import os
 import re
 import pwd
 import shutil
+import stat
 import subprocess
 import sys
 
@@ -188,11 +189,40 @@ def _grant_acl(path, username):
         raise ExchangeDirError(f"ACL verification failed for '{username}' on {path}")
 
 
+def _warn_exists(target, username):
+    """Log that the directory ``target`` already exists and return it unchanged.
+
+    Its permissions and ACL are left as they are, so ``username`` is not
+    granted access by this call.
+
+    Raises
+    ------
+    ExchangeDirError
+        If ``target`` is not a real directory: a file, a symlink (even one to a
+        directory, which could point outside the exchange area) or something else.
+    """
+    # lstat, not stat: a symlink is reported as a link, not as what it points to
+    try:
+        mode = os.lstat(target).st_mode
+    except OSError as exc:
+        raise ExchangeDirError(f"Could not check existing path {target}: {exc}")
+    if not stat.S_ISDIR(mode):
+        raise ExchangeDirError(f"'{target}' already exists and is not a directory")
+
+    service_log(COMMAND_NAME, "WARNING",
+                f"Directory already exists, skipped creation; ACL added for user '{username}' not performed",
+                path=target, username=username)
+    return target
+
+
 def create_exchange_dir(username, dirname, exchange_dir=EXCHANGE_DIR, debug=False):
     """Create ``dirname`` under the exchange directory and give ``username`` rwx via ACL.
 
-    The directory must not already exist. If the ACL step fails, the newly
-    created (still empty) directory is removed.
+    If ``dirname`` already exists as a directory, nothing is changed: a WARNING
+    is logged and its path is returned, so the command exits 0 and a chained
+    request can go on. If it exists as anything else (a file, or a symlink even
+    to a directory), ``ExchangeDirError`` is raised. If the ACL step fails, the newly created
+    (still empty) directory is removed.
 
     Parameters
     ----------
@@ -208,7 +238,7 @@ def create_exchange_dir(username, dirname, exchange_dir=EXCHANGE_DIR, debug=Fals
     Returns
     -------
     str
-        Absolute path of the created directory.
+        Absolute path of the created directory, or of the existing one.
 
     Raises
     ------
@@ -218,7 +248,7 @@ def create_exchange_dir(username, dirname, exchange_dir=EXCHANGE_DIR, debug=Fals
     Examples
     --------
     From the command line, which calls this function and exits 1 on an ``ExchangeDirError``
-    (for example when ``mydata`` already exists):
+    (for example when ``jdoe`` is not a user on this machine):
 
     $ gdexws create-exchange-dir jdoe mydata
 
@@ -239,7 +269,7 @@ def create_exchange_dir(username, dirname, exchange_dir=EXCHANGE_DIR, debug=Fals
     if os.path.dirname(os.path.normpath(target)) != base:
         raise ExchangeDirError("Target path is not directly inside the exchange directory")
     if os.path.lexists(target):
-        raise ExchangeDirError(f"'{dirname}' already exists in the exchange directory")
+        return _warn_exists(target, username)
 
     if debug:
         service_log(COMMAND_NAME, "DEBUG", "Creating directory", path=target, username=username)
@@ -252,7 +282,8 @@ def create_exchange_dir(username, dirname, exchange_dir=EXCHANGE_DIR, debug=Fals
         try:
             os.mkdir(dirname, mode=_DIR_MODE, dir_fd=base_fd)
         except FileExistsError:
-            raise ExchangeDirError(f"'{dirname}' already exists in the exchange directory")
+            # created between the lexists check above and this mkdir
+            return _warn_exists(target, username)
         except OSError as exc:
             raise ExchangeDirError(f"Could not create directory: {exc}")
 

@@ -72,7 +72,15 @@ class TestBuildAndUploadArtifacts:
         assert len(request.chain_tasks) == 1
         assert request.chain_tasks[0].files == ["Web-services/test.nc"]
         assert request.chain_tasks[0].commands[0].model_dump()["global-attr-name"] == "gdex_dsid"
-        pbs.assert_called_once_with("https://b/payload.json", request_id="rid")
+        # no ChainWallTime in the request: the 48h default reaches the PBS script
+        pbs.assert_called_once_with("https://b/payload.json", request_id="rid", walltime="48:00:00")
+
+    def test_request_walltime_reaches_pbs_script(self):
+        with patch.object(transform_tasks, "create_transform_payload", return_value="https://b/payload.json"), \
+             patch.object(transform_tasks, "create_pbs_script", return_value="https://b/x.pbs") as pbs:
+            transform_tasks.create_boreas_artifacts.apply(args=[{**REQUEST_DICT, "ChainWallTime": "02:30:00"}, "rid"]).get()
+
+        assert pbs.call_args.kwargs["walltime"] == "02:30:00"
 
 
 class TestSubmitDscheckDownload:
@@ -112,9 +120,7 @@ class TestSubmitDscheckDownload:
         mock_db.pgadd.assert_called_once()
         row = mock_db.pgadd.call_args.args[1]
         condition = mock_db.pgget.call_args.args[2]
-        assert condition == (
-            f"command = 'curl' AND argv = '{row['argv']}' AND qoptions = '{row['qoptions']}'"
-        )
+        assert condition == f"command = 'curl' AND argv = '{row['argv']}'"
 
     def test_invalid_cindex_retries_then_fails(self, mock_db):
         mock_db.pgadd.return_value = 0
@@ -130,25 +136,25 @@ class TestAddDscheckRowLookup:
     RECORD = {
         "command": "qsub",
         "argv": "-v REQUEST_ID transform.rid.pbs",
-        "qoptions": "-l walltime=00:05:00,select=1:ncpus=1:mem=1gb",
     }
 
-    def test_lookup_matches_command_argv_and_qoptions(self, mock_db):
+    def test_lookup_matches_command_and_argv(self, mock_db):
         mock_db.pgadd.return_value = 0
         mock_db.pgget.return_value = {"cindex": 5}
 
         assert transform_tasks._add_dscheck_row(self.RECORD) == 5
         assert mock_db.pgget.call_args.args[2] == (
-            "command = 'qsub' AND argv = '-v REQUEST_ID transform.rid.pbs' "
-            "AND qoptions = '-l walltime=00:05:00,select=1:ncpus=1:mem=1gb'"
+            "command = 'qsub' AND argv = '-v REQUEST_ID transform.rid.pbs'"
         )
 
-    def test_record_without_qoptions_is_rejected(self, mock_db):
+    def test_lookup_ignores_qoptions(self, mock_db):
+        # a record that still carries qoptions (the curl row) is looked up by command and argv only
         mock_db.pgadd.return_value = 0
-        record = {k: v for k, v in self.RECORD.items() if k != "qoptions"}
+        mock_db.pgget.return_value = {"cindex": 6}
+        record = {**self.RECORD, "qoptions": "-l walltime=00:01:00,select=1:ncpus=1:mem=1gb"}
 
-        with pytest.raises(KeyError, match="qoptions"):
-            transform_tasks._add_dscheck_row(record)
+        assert transform_tasks._add_dscheck_row(record) == 6
+        assert "qoptions" not in mock_db.pgget.call_args.args[2]
 
 
 class TestWaitForScriptAndSubmitQsub:
@@ -163,7 +169,8 @@ class TestWaitForScriptAndSubmitQsub:
         assert row["argv"] == "-v REQUEST_ID transform.rid.pbs"
         assert row["environments"] == "REQUEST_ID=rid"
         assert row["workdir"] == str(workdir)
-        assert row["qoptions"].startswith("-l walltime=")
+        # resource limits come from the #PBS lines in the script, not dscheck qoptions
+        assert "qoptions" not in row
 
     def test_qsub_argv_fits_dscheck_column_with_a_real_job_id(self, workdir, mock_db):
         rid = str(uuid.uuid4())
@@ -180,9 +187,8 @@ class TestWaitForScriptAndSubmitQsub:
         result = transform_tasks.add_dscheck_qsub.apply(args=[prev]).get()
 
         assert result["cindex_submit"] == 888
-        row = mock_db.pgadd.call_args.args[1]
         assert mock_db.pgget.call_args.args[2] == (
-            f"command = 'qsub' AND argv = '-v REQUEST_ID transform.rid.pbs' AND qoptions = '{row['qoptions']}'"
+            "command = 'qsub' AND argv = '-v REQUEST_ID transform.rid.pbs'"
         )
 
     def test_missing_script_retries_without_submitting(self, workdir, mock_db):

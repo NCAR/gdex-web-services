@@ -94,20 +94,56 @@ class TestCreate:
                 create_exchange_dir(USER, "proj", exchange_dir=exchange)
         assert os.listdir(exchange) == []
 
-    def test_existing_dir_fails_and_is_untouched(self, exchange):
-        os.mkdir(os.path.join(exchange, "proj"))
-        with patch.object(ced, "_run_acl_tool") as run:
-            with pytest.raises(ExchangeDirError, match="already exists"):
-                create_exchange_dir(USER, "proj", exchange_dir=exchange)
+    def test_existing_dir_warns_and_is_untouched(self, exchange):
+        path = os.path.join(exchange, "proj")
+        os.mkdir(path, 0o755)
+        with patch.object(ced, "_run_acl_tool") as run, \
+                patch.object(ced, "service_log") as log:
+            result = create_exchange_dir(USER, "proj", exchange_dir=exchange)
+        assert result == os.path.join(os.path.realpath(exchange), "proj")
         run.assert_not_called()
+        assert log.call_args.args[1] == "WARNING"
+        assert f"ACL added for user '{USER}' not performed" in log.call_args.args[2]
+        assert stat.S_IMODE(os.stat(path).st_mode) == 0o755
 
-    def test_existing_symlink_fails(self, exchange, tmp_path):
+    def test_existing_symlink_to_dir_fails_and_is_untouched(self, exchange, tmp_path):
         outside = tmp_path / "outside"
         outside.mkdir()
         os.symlink(outside, os.path.join(exchange, "link"))
         with patch.object(ced, "_run_acl_tool") as run:
-            with pytest.raises(ExchangeDirError, match="already exists"):
+            with pytest.raises(ExchangeDirError, match="not a directory"):
                 create_exchange_dir(USER, "link", exchange_dir=exchange)
+        run.assert_not_called()
+        assert os.path.islink(os.path.join(exchange, "link"))
+
+    def test_existing_file_fails_and_is_untouched(self, exchange):
+        path = os.path.join(exchange, "proj")
+        with open(path, "w") as f:
+            f.write("data")
+        with patch.object(ced, "_run_acl_tool") as run:
+            with pytest.raises(ExchangeDirError, match="not a directory"):
+                create_exchange_dir(USER, "proj", exchange_dir=exchange)
+        run.assert_not_called()
+        assert os.path.isfile(path)
+
+    def test_dir_created_after_check_warns(self, exchange):
+        """Another process makes the dir between the lexists check and mkdir."""
+        os.mkdir(os.path.join(exchange, "proj"))
+        with patch.object(ced.os.path, "lexists", return_value=False), \
+                patch.object(ced, "_run_acl_tool") as run, \
+                patch.object(ced, "service_log") as log:
+            create_exchange_dir(USER, "proj", exchange_dir=exchange)
+        run.assert_not_called()
+        assert log.call_args.args[1] == "WARNING"
+        assert f"ACL added for user '{USER}' not performed" in log.call_args.args[2]
+
+    def test_file_created_after_check_fails(self, exchange):
+        """Another process makes a file (not a dir) between the lexists check and mkdir."""
+        open(os.path.join(exchange, "proj"), "w").close()
+        with patch.object(ced.os.path, "lexists", return_value=False), \
+                patch.object(ced, "_run_acl_tool") as run:
+            with pytest.raises(ExchangeDirError, match="not a directory"):
+                create_exchange_dir(USER, "proj", exchange_dir=exchange)
         run.assert_not_called()
 
     @pytest.mark.parametrize("name", ["..", "../escape", "/etc", "a/b"])
