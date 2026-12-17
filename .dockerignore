@@ -1,0 +1,12 @@
+# Keep secrets and files the image never needs out of the build context.
+# (The Dockerfile only copies requirements.txt and app/, so this also stops a stray token file
+# under app/ from being baked into the image pushed to Harbor.)
+**/*.token
+.env
+.env.*
+.git
+.github
+.venv
+**/__pycache__
+**/*.pyc
+.pytest_cache

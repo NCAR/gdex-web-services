@@ -15,8 +15,11 @@ State letters (the same letters PBS shows in the qstat "S" column):
     Q  queued          H  held          R  running          F  finished
     UNKNOWN            the signals disagree, so no letter is guessed
 
-The token is read from casper.token in the same folder as this script, or from the
-WEBAPI_TOKEN environment variable if the file is missing. You can also pass token=... directly.
+The token is read from the WEBAPI_TOKEN environment variable (the Celery worker gets it from a
+Kubernetes secret), or you can pass token=... directly. Only the command line also looks for a
+casper.token file next to this script (or --token-file); library calls never read a file, so a
+stray token file can never end up used, or baked into the container image.
+Only https:// WebAPI URLs are accepted, so the token is never sent unencrypted.
 Needs only the Python 3 standard library.
 """
 import argparse
@@ -27,12 +30,16 @@ import signal
 import ssl
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime
 
 DEFAULT_HOST = "https://casper-pbs.hpc.ucar.edu:8080/graphql"
 DEFAULT_SUFFIX = "casper-pbs"
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+# Seconds to wait for the WebAPI. Short on purpose: watch_job calls it from a Celery worker,
+# and a hanging WebAPI must not tie up worker slots.
+REQUEST_TIMEOUT = 10
 
 # Fields confirmed on this server
 STATUS_FIELDS = "jobId comment holdType startTime endTime status { state exitStatus }"
@@ -65,18 +72,31 @@ def normalize_job_id(job_id, suffix=DEFAULT_SUFFIX):
 
 
 def read_token(token_file=None):
-    token_file = token_file or os.path.join(SCRIPT_DIR, "casper.token")
-    if os.path.isfile(token_file):
+    """Return the WebAPI token: from token_file if one is given, otherwise from WEBAPI_TOKEN.
+
+    No file is looked for by default, so a token file left in the source folder is never read
+    by the worker (see main() for the command line's casper.token convenience).
+    """
+    if token_file:
+        if not os.path.isfile(token_file):
+            raise WebAPIError("Token file not found: %s" % token_file)
         with open(token_file) as f:
             return "".join(f.read().split())  # strip newline and stray spaces
-    if os.environ.get("WEBAPI_TOKEN"):
-        return os.environ["WEBAPI_TOKEN"].strip()
-    raise WebAPIError("Token file not found: %s (and WEBAPI_TOKEN is not set)" % token_file)
+    token = (os.environ.get("WEBAPI_TOKEN") or "").strip()
+    if not token:
+        raise WebAPIError("WEBAPI_TOKEN is not set")
+    return token
 
 
 # ---------- Talking to the server ----------
-def gql(host, token, query, verify_tls=False):
-    """POST one GraphQL query and return the parsed JSON."""
+def gql(host, token, query, verify_tls=False, timeout=REQUEST_TIMEOUT):
+    """POST one GraphQL query and return the parsed JSON.
+
+    Only https:// URLs are accepted: the token travels in the request, and urlopen would also
+    follow other schemes (http:// sends it unencrypted, file:// reads local files).
+    """
+    if urllib.parse.urlparse(host).scheme != "https":
+        raise WebAPIError("The WebAPI URL must start with https:// (got %r)" % host)
     body = json.dumps({"query": query}).encode()
     req = urllib.request.Request(
         host,
@@ -84,10 +104,10 @@ def gql(host, token, query, verify_tls=False):
         headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
     )
     ctx = None
-    if host.startswith("https") and not verify_tls:
+    if not verify_tls:
         ctx = ssl._create_unverified_context()  # same as curl -k
     try:
-        with urllib.request.urlopen(req, context=ctx, timeout=30) as r:
+        with urllib.request.urlopen(req, context=ctx, timeout=timeout) as r:
             raw = r.read().decode()
     except urllib.error.HTTPError as e:
         raw = e.read().decode()
@@ -321,14 +341,20 @@ def main():
     parser.add_argument("--full-report", action="store_true",
                         help="print the full status, detail and resources report instead of just the letter")
     parser.add_argument("--host", default=os.environ.get("PBS_WEBAPI_URL", DEFAULT_HOST), help="GraphQL endpoint URL")
-    parser.add_argument("--token-file", default=os.path.join(SCRIPT_DIR, "casper.token"))
+    parser.add_argument("--token-file", default=None,
+                        help="file holding the token (default: casper.token next to this script if it "
+                             "exists, otherwise the WEBAPI_TOKEN environment variable)")
     parser.add_argument("--suffix", default=os.environ.get("PBS_SERVER_SUFFIX", DEFAULT_SUFFIX),
                         help="server part added when the job ID has no dot")
     parser.add_argument("--verify-tls", action="store_true", help="verify the server certificate (off by default)")
     args = parser.parse_args()
 
     try:
-        token = read_token(args.token_file)
+        token_file = args.token_file
+        default_file = os.path.join(SCRIPT_DIR, "casper.token")
+        if token_file is None and os.path.isfile(default_file):
+            token_file = default_file  # command line convenience only; library calls use the env var
+        token = read_token(token_file)
         if args.full_report:
             print(build_full_report(args.job_id, args.host, token, args.verify_tls, args.suffix))
         else:

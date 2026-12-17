@@ -4,7 +4,8 @@ from unittest.mock import patch
 import pytest
 
 from app.utils import pbs_job_status
-from app.utils.pbs_job_status import JobNotFound, WebAPIError, classify, get_job_info, get_job_state
+from app.utils.pbs_job_status import (
+    REQUEST_TIMEOUT, JobNotFound, WebAPIError, classify, get_job_info, get_job_state, gql, read_token)
 
 
 def _node(state, start=0, end=0, exit_status=0, comment="", hold=None):
@@ -76,19 +77,51 @@ class TestGetJobInfo:
              pytest.raises(WebAPIError):
             get_job_info("7209930.casper-pbs", token="t")
 
-    def test_token_from_env_when_no_file(self, monkeypatch, tmp_path):
-        monkeypatch.setattr(pbs_job_status, "SCRIPT_DIR", str(tmp_path))
+    def test_token_comes_from_env(self, monkeypatch):
         monkeypatch.setenv("WEBAPI_TOKEN", " secret \n")
         with self._gql(_node(1)) as gql:
             get_job_info("1.casper-pbs")
         assert gql.call_args.args[1] == "secret"
 
-    def test_missing_token_raises_pbs_error(self, monkeypatch, tmp_path):
+    def test_library_ignores_a_token_file_next_to_the_script(self, monkeypatch, tmp_path):
+        # a stray casper.token must never be picked up by the worker
+        (tmp_path / "casper.token").write_text("from-file")
+        monkeypatch.setattr(pbs_job_status, "SCRIPT_DIR", str(tmp_path))
+        monkeypatch.setenv("WEBAPI_TOKEN", "from-env")
+        assert read_token() == "from-env"
+
+    def test_missing_token_raises_web_api_error(self, monkeypatch, tmp_path):
+        (tmp_path / "casper.token").write_text("from-file")
         monkeypatch.setattr(pbs_job_status, "SCRIPT_DIR", str(tmp_path))
         monkeypatch.delenv("WEBAPI_TOKEN", raising=False)
         with pytest.raises(WebAPIError):
             get_job_info("1.casper-pbs")
 
+    def test_explicit_token_file_is_read(self, tmp_path):
+        token_file = tmp_path / "my.token"
+        token_file.write_text(" abc \n")
+        assert read_token(str(token_file)) == "abc"
+        with pytest.raises(WebAPIError):
+            read_token(str(tmp_path / "missing.token"))
+
     def test_unsafe_job_id_is_rejected(self):
         with pytest.raises(ValueError):
             get_job_info('1"} evil', token="t")
+
+
+class TestGql:
+    @pytest.mark.parametrize("url", ["http://casper-pbs.hpc.ucar.edu:8080/graphql",
+                                     "file:///etc/passwd", "ftp://host/x", "casper-pbs/graphql"])
+    def test_only_https_urls_are_accepted(self, url):
+        with patch.object(pbs_job_status.urllib.request, "urlopen") as urlopen, \
+             pytest.raises(WebAPIError, match="https"):
+            gql(url, "t", "{ jobs }")
+        urlopen.assert_not_called()  # the token is never sent
+
+    def test_short_timeout_is_used_for_the_request(self):
+        response = patch.object(pbs_job_status.urllib.request, "urlopen")
+        with response as urlopen:
+            urlopen.return_value.__enter__.return_value.read.return_value = b"{}"
+            gql("https://casper-pbs.hpc.ucar.edu:8080/graphql", "t", "{ jobs }")
+        assert urlopen.call_args.kwargs["timeout"] == REQUEST_TIMEOUT
+        assert REQUEST_TIMEOUT <= 10
