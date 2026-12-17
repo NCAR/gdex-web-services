@@ -7,7 +7,7 @@ Command line:
     ./pbs_job_status.py 6432551 --full-report         # prints the full status / detail / resources report
 
 As a function (for example inside an API server):
-    from app.utils.pbs_job_status import get_job_state, JobNotFound, PBSError
+    from app.utils.pbs_job_status import get_job_state, JobNotFound, WebAPIError
 
     letter = get_job_state("6432551.casper-pbs")      # -> "R"
 
@@ -23,6 +23,7 @@ import argparse
 import json
 import os
 import re
+import signal
 import ssl
 import sys
 import urllib.error
@@ -43,11 +44,11 @@ FULL_FIELDS = (
 
 
 # ---------- Errors (raised, never sys.exit, so an API server can handle them) ----------
-class PBSError(Exception):
-    """Could not talk to PBS, or PBS/GraphQL rejected the request."""
+class WebAPIError(Exception):
+    """Could not talk to the PBS WebAPI (unreachable, bad token, bad response), or GraphQL rejected the request."""
 
 
-class JobNotFound(PBSError):
+class JobNotFound(WebAPIError):
     """PBS has no record of the job (wrong ID, or purged from history)."""
 
 
@@ -70,7 +71,7 @@ def read_token(token_file=None):
             return "".join(f.read().split())  # strip newline and stray spaces
     if os.environ.get("WEBAPI_TOKEN"):
         return os.environ["WEBAPI_TOKEN"].strip()
-    raise PBSError("Token file not found: %s (and WEBAPI_TOKEN is not set)" % token_file)
+    raise WebAPIError("Token file not found: %s (and WEBAPI_TOKEN is not set)" % token_file)
 
 
 # ---------- Talking to the server ----------
@@ -91,11 +92,11 @@ def gql(host, token, query, verify_tls=False):
     except urllib.error.HTTPError as e:
         raw = e.read().decode()
     except Exception as e:
-        raise PBSError("Could not reach the server: %s" % e)
+        raise WebAPIError("Could not reach the server: %s" % e)
     try:
         return json.loads(raw)
     except ValueError:
-        raise PBSError("Server did not return valid JSON: %s" % raw[:300])
+        raise WebAPIError("Server did not return valid JSON: %s" % raw[:300])
 
 
 def job_query(job_id, selection):
@@ -107,10 +108,10 @@ def job_query(job_id, selection):
 
 
 def fetch_job_node(job_id, selection, host, token, verify_tls):
-    """Return the job's fields, or raise JobNotFound / PBSError."""
+    """Return the job's fields, or raise JobNotFound / WebAPIError."""
     resp = gql(host, token, job_query(job_id, selection), verify_tls)
     if "errors" in resp:
-        raise PBSError("GraphQL rejected the request: " + json.dumps(resp["errors"]))
+        raise WebAPIError("GraphQL rejected the request: " + json.dumps(resp["errors"]))
     edges = (((resp.get("data") or {}).get("jobs")) or {}).get("edges") or []
     if not edges:
         raise JobNotFound("Job %s not found (wrong ID, or purged from PBS history)." % job_id)
@@ -123,8 +124,44 @@ def has_time(v):
     return v not in (None, "", 0, "0")
 
 
+# Signals that PBS typically sends to end a job; the hint is shown next to the signal name
+_SIGNAL_HINTS = {
+    signal.SIGTERM: "usually a walltime limit or qdel",
+    signal.SIGKILL: "usually a memory limit or a forced kill",
+}
+
+
+def describe_exit(code):
+    """Explain a finished job's exit status in words, using the PBS Pro convention:
+
+        0         the job script succeeded
+        1-255     the job script's own exit status (here: what the script's last command returned)
+        256 + N   the job was killed by signal N (271 = SIGTERM, 265 = SIGKILL)
+        negative  PBS itself could not run the job (a PBS-internal code)
+
+    Assumes the WebAPI reports PBS's raw Exit_status. Codes are not listed one by one, so any
+    code gets an explanation; check a real killed job with --full-report to confirm.
+    """
+    if code is None:
+        return "exit status unknown"
+    if code < 0:
+        return "exit %s: PBS could not run the job (PBS code %s)" % (code, code)
+    if code >= 256:
+        number = code - 256
+        try:
+            sig = signal.Signals(number)
+            hint = _SIGNAL_HINTS.get(sig)
+            name = "%s %s%s" % (number, sig.name, ", " + hint if hint else "")
+        except ValueError:
+            name = str(number)
+        return "exit %s: killed by signal %s" % (code, name)
+    return "exit %s: job script exited with status %s" % (code, code)
+
+
 def classify(node):
-    """Return {"letter", "summary", "finished", "exit_status"} for a job.
+    """Return {"letter", "summary", "finished", "exit_status", "failed"} for a job.
+
+    failed is True only for a finished job whose exit status is not 0.
 
     Evidence from this server:
       - running job:  state 7, startTime set, endTime 0, exitStatus 0 (placeholder), no "finished" in comment
@@ -139,31 +176,42 @@ def classify(node):
 
     if state == 7 and ended:
         return {"letter": "UNKNOWN", "summary": "Unknown (state 7 but end signals present)",
-                "finished": False, "exit_status": None}
+                "finished": False, "exit_status": None, "failed": False}
     if ended or state == 10:
         code = status.get("exitStatus")
-        text = "Finished OK" if code == 0 else "Finished with error (exit %s)" % show(code)
-        return {"letter": "F", "summary": text, "finished": True, "exit_status": code}
+        text = "Finished OK" if code == 0 else "Finished with error (%s)" % describe_exit(code)
+        return {"letter": "F", "summary": text, "finished": True, "exit_status": code,
+                "failed": code != 0}
     if node.get("holdType"):
         return {"letter": "H", "summary": "Held (%s)" % node["holdType"],
-                "finished": False, "exit_status": None}
+                "finished": False, "exit_status": None, "failed": False}
     if started or state == 7:
-        return {"letter": "R", "summary": "Running", "finished": False, "exit_status": None}
-    return {"letter": "Q", "summary": "Queued", "finished": False, "exit_status": None}
+        return {"letter": "R", "summary": "Running", "finished": False, "exit_status": None, "failed": False}
+    return {"letter": "Q", "summary": "Queued", "finished": False, "exit_status": None, "failed": False}
 
 
 # ---------- Public function for an API server ----------
-def get_job_state(job_id, host=None, token=None, verify_tls=False, suffix=DEFAULT_SUFFIX):
-    """Return the PBS state letter for a job: "Q", "H", "R", "F" (or "UNKNOWN").
+def get_job_info(job_id, host=None, token=None, verify_tls=False, suffix=DEFAULT_SUFFIX):
+    """Return the classify() result for a job:
+    {"letter", "summary", "finished", "exit_status"}.
 
-    Raises JobNotFound if PBS has no record of the job, PBSError for connection or
-    GraphQL problems, and ValueError for a job ID with unsafe characters.
+    exit_status is only set once the job has finished (letter "F").
+    Raises the same errors as get_job_state.
     """
     job_id = normalize_job_id(job_id, suffix)
     host = host or os.environ.get("PBS_WEBAPI_URL", DEFAULT_HOST)
     token = token or read_token()
     node = fetch_job_node(job_id, STATUS_FIELDS, host, token, verify_tls)
-    return classify(node)["letter"]
+    return classify(node)
+
+
+def get_job_state(job_id, host=None, token=None, verify_tls=False, suffix=DEFAULT_SUFFIX):
+    """Return the PBS state letter for a job: "Q", "H", "R", "F" (or "UNKNOWN").
+
+    Raises JobNotFound if PBS has no record of the job, WebAPIError for connection or
+    GraphQL problems, and ValueError for a job ID with unsafe characters.
+    """
+    return get_job_info(job_id, host, token, verify_tls, suffix)["letter"]
 
 
 # ---------- Formatting for the full report ----------
@@ -249,7 +297,7 @@ def build_full_report(job_id, host=None, token=None, verify_tls=False, suffix=DE
                               host, token, verify_tls)
         wt = (((used.get("resourcesUsed") or {}).get("jobResources")) or {}).get("wallClockTime")
         row("Walltime used", fmt_walltime(wt))
-    except PBSError:
+    except WebAPIError:
         row("Walltime used", "(not available)")
     try:
         req = fetch_job_node(job_id, "resourcesRequested { jobResources { slots physicalMemory wallClockTime } }",
@@ -258,7 +306,7 @@ def build_full_report(job_id, host=None, token=None, verify_tls=False, suffix=DE
         row("CPUs requested", show(jr.get("slots")))
         row("Memory requested", fmt_mem(jr.get("physicalMemory")))
         row("Walltime req.", fmt_walltime(jr.get("wallClockTime")))
-    except PBSError:
+    except WebAPIError:
         row("Requested", "(not available)")
 
     lines.append("")
@@ -288,7 +336,7 @@ def main():
     except JobNotFound as e:
         print(e, file=sys.stderr)
         sys.exit(1)
-    except (PBSError, ValueError) as e:
+    except (WebAPIError, ValueError) as e:
         print("Error: %s" % e, file=sys.stderr)
         sys.exit(2)
 
