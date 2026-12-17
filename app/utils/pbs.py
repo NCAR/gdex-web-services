@@ -1,6 +1,7 @@
 """Utilities for generating and uploading PBS job scripts to Boreas."""
 
 from app.utils.boreas import _OBJECT_STORE_ENDPOINT, s3_client
+from app.utils.job_log import job_log_url
 
 _BUCKET = "gdex-services"
 _PBS_PREFIX = "services_tmp/pbs"
@@ -44,6 +45,9 @@ def _generate_pbs_script(
     str
         Complete PBS script content.
     """
+    # Where watch_job uploads this job's log (upload_job_log("transform", ...)). Built with the
+    # shell's $REQUEST_ID, like the local JSONL path, so both name the same request.
+    boreas_log_url = job_log_url("transform", "$REQUEST_ID")
     pbs_script = f"""### Job Name
 #PBS -N {job_name}
 ### Charging account
@@ -67,6 +71,7 @@ PAYLOAD="{payload_url}"
 ### SETUP .jsonl
 jsonl_dir="/glade/campaign/collections/gdex/data/exchange/Web-services/"
 output_jsonl="$jsonl_dir/$REQUEST_ID.gdexws.jsonl"
+boreas_log_url="{boreas_log_url}"
 
 # Clear or create file
 > "$output_jsonl"
@@ -76,6 +81,7 @@ time_iso=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
 echo '{{"command": "pbs", "time_of_process": "'$time_iso'", "level": "INFO", "process_message": "PBS job started"}}' >> "$output_jsonl"
 echo '{{"command": "pbs", "time_of_process": "'$time_iso'", "level": "INFO", "process_message": "This is the jsonl with REQUEST_ID:'$REQUEST_ID'"}}' >> "$output_jsonl"
 echo '{{"command": "pbs", "time_of_process": "'$time_iso'", "level": "INFO", "process_message": "jsonl location: '$output_jsonl'"}}' >> "$output_jsonl"
+echo '{{"command": "pbs", "time_of_process": "'$time_iso'", "level": "INFO", "process_message": "boreas log location: '$boreas_log_url'"}}' >> "$output_jsonl"
 # PBS job id and execution host: only known once the job is running
 echo '{{"command": "pbs", "time_of_process": "'$time_iso'", "level": "INFO", "process_message": "PBS job running", "pbs_jobid": "'"$PBS_JOBID"'", "hostname": "'"$(hostname)"'"}}' >> "$output_jsonl"
 

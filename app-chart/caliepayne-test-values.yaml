@@ -35,6 +35,14 @@ webapp:
   # contain the keys access_key_id and secret_key.
   objectStore:
     secretName: boreas
+  # Existing secret (created out-of-band via kubectl, not managed by this chart)
+  # with the PBS GraphQL WebAPI token, exposed as WEBAPI_TOKEN and read by
+  # app/utils/pbs_job_status.py read_token. Only the Celery worker gets it (watch_job
+  # runs there); the API pod does not need it.
+  pbsWebapi:
+    existingSecret:
+      name: pbs-webapi-token  # reference existing secret named pbs-webapi-token
+      key: token              # the key inside that secret
   baoToken:
     existingSecret:
       name : baotoken  # reference existing secret named BAOTOKEN

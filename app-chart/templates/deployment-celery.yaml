@@ -89,6 +89,12 @@ spec:
             secretKeyRef:
               name: {{ .Values.webapp.objectStore.secretName }}
               key: secret_key
+        # PBS GraphQL WebAPI token (app/utils/pbs_job_status.py read_token)
+        - name: WEBAPI_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Values.webapp.pbsWebapi.existingSecret.name }}
+              key: {{ .Values.webapp.pbsWebapi.existingSecret.key }}
         - name: PGDB01_PASSWORD
           valueFrom:
             secretKeyRef:

@@ -26,6 +26,7 @@ htmlcov/
 # Env / secrets
 .env
 .env.*
+*.token
 
 # macOS
 .DS_Store
