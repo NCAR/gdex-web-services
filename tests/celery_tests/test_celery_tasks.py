@@ -9,6 +9,7 @@ from celery.result import AsyncResult
 from app.celery_app import celery_app
 from app.tasks import callback_task, transform_tasks
 from app.tasks.callback_task import CallbackError
+from app.utils.pbs_job_status import JobNotFound, WebAPIError
 from gdexws.utils.logging import log_format
 
 REQUEST_DICT = {
@@ -337,6 +338,176 @@ class TestWatchJob:
         assert status.state == "PBS_PROGRESS"
         assert status.info["json_decode_msg"] == "json decode fail at line 1"
         assert reschedule.call_args.kwargs["args"][:3] == ["rid-8", None, 1]
+
+
+PBS_ID = "7209930.casper-pbs"
+
+
+def _pbs_info(letter, exit_status=None):
+    """A get_job_info() result for the given PBS state letter."""
+    finished = letter == "F"
+    summary = {"Q": "Queued", "H": "Held (u)", "R": "Running", "UNKNOWN": "Unknown"}.get(
+        letter, "Finished OK" if exit_status == 0 else f"Finished with error (exit {exit_status})")
+    return {"letter": letter, "summary": summary, "finished": finished,
+            "exit_status": exit_status if finished else None}
+
+
+def _running_log(path, *more):
+    """A log whose job has started and reported its PBS job id, plus any extra lines."""
+    _write_jsonl(path, [_pbs_line("PBS job started"),
+                        _pbs_line("PBS job running", pbs_jobid=PBS_ID, hostname="casper61"),
+                        *more])
+
+
+class TestWatchJobPbsCheck:
+    """Phase b of watch_job: once the log gives the PBS job id, PBS is asked whether the job is alive."""
+
+    @pytest.mark.parametrize("letter", ["Q", "H", "R", "UNKNOWN"])
+    def test_alive_job_keeps_polling_and_saves_job_id(self, workdir, letter):
+        rid = f"rid-pa-{letter}"
+        _running_log(workdir / f"{rid}.gdexws.jsonl")
+        with patch.object(transform_tasks, "get_job_info", return_value=_pbs_info(letter)) as pbs, \
+             patch.object(transform_tasks.watch_job, "apply_async") as reschedule, \
+             patch.object(transform_tasks, "upload_job_log"):
+            transform_tasks.watch_job.apply(args=[rid], task_id=rid)
+
+        pbs.assert_called_once_with(PBS_ID)
+        status = AsyncResult(rid, app=celery_app)
+        assert status.state == "PBS_PROGRESS"
+        assert status.info["pbs_jobid"] == PBS_ID
+        reschedule.assert_called_once()
+        assert reschedule.call_args.kwargs["args"][5] is not None  # PBS check time carried forward
+
+    def test_finished_without_terminal_line_reports_failure_and_notifies(self, workdir):
+        # e.g. killed at its walltime: the script's last echo never ran
+        rid = "rid-pk"
+        _running_log(workdir / f"{rid}.gdexws.jsonl", log_format("transform", "INFO", "Starting ChainTask 2 of 2"))
+        with patch.object(transform_tasks, "get_job_info", return_value=_pbs_info("F", exit_status=271)), \
+             patch.object(transform_tasks.watch_job, "apply_async") as reschedule, \
+             patch.object(transform_tasks.notify_callback, "apply_async") as notify, \
+             patch.object(transform_tasks, "upload_job_log"):
+            transform_tasks.watch_job.apply(args=[rid, "https://portal/cb"], task_id=rid)
+
+        reschedule.assert_not_called()
+        status = AsyncResult(rid, app=celery_app)
+        assert status.state == "PBS_FAILURE_REPORTED"
+        assert status.info["pbs_jobid"] == PBS_ID
+        assert status.info["exit_status"] == 271
+        assert PBS_ID in status.info["msg"]
+        assert notify.call_args.kwargs["task_id"] == f"{rid}:callback-final"
+        payload, url = notify.call_args.kwargs["args"]
+        assert url == "https://portal/cb"
+        assert payload["status"] == "PBS_FAILURE_REPORTED"
+        assert payload["result"]["exit_status"] == 271
+
+    def test_job_not_found_reports_failure(self, workdir):
+        rid = "rid-pn"
+        _running_log(workdir / f"{rid}.gdexws.jsonl")
+        with patch.object(transform_tasks, "get_job_info",
+                          side_effect=JobNotFound("gone")), \
+             patch.object(transform_tasks.watch_job, "apply_async") as reschedule, \
+             patch.object(transform_tasks, "upload_job_log"):
+            transform_tasks.watch_job.apply(args=[rid], task_id=rid)
+
+        reschedule.assert_not_called()
+        status = AsyncResult(rid, app=celery_app)
+        assert status.state == "PBS_FAILURE_REPORTED"
+        assert status.info["exit_status"] is None
+        assert "no record" in status.info["msg"]
+
+    def test_terminal_line_written_before_pbs_check_wins(self, workdir):
+        # the job finishes between the log read and the PBS check: the re-read finds its last line
+        rid = "rid-pr"
+        log_path = workdir / f"{rid}.gdexws.jsonl"
+        _running_log(log_path)
+
+        def finish_then_report(_job_id):
+            _running_log(log_path, _pbs_line("PBS job completed"))
+            return _pbs_info("F", exit_status=0)
+
+        with patch.object(transform_tasks, "get_job_info", side_effect=finish_then_report), \
+             patch.object(transform_tasks.watch_job, "apply_async") as reschedule, \
+             patch.object(transform_tasks.notify_callback, "apply_async") as notify, \
+             patch.object(transform_tasks, "upload_job_log") as upload:
+            transform_tasks.watch_job.apply(args=[rid, "https://portal/cb"], task_id=rid)
+
+        reschedule.assert_not_called()
+        assert AsyncResult(rid, app=celery_app).state == "SUCCESS"
+        payload, _ = notify.call_args.kwargs["args"]
+        assert payload["status"] == "SUCCESS"
+        assert payload["result"]["process_message"] == "PBS job completed"
+        # the late last line is uploaded to Boreas too
+        assert len(upload.call_args.args[2]) == 3
+
+    def test_webapi_error_keeps_polling(self, workdir):
+        rid = "rid-pe"
+        _running_log(workdir / f"{rid}.gdexws.jsonl")
+        with patch.object(transform_tasks, "get_job_info",
+                          side_effect=WebAPIError("Could not reach the server")), \
+             patch.object(transform_tasks.watch_job, "apply_async") as reschedule, \
+             patch.object(transform_tasks.notify_callback, "apply_async") as notify, \
+             patch.object(transform_tasks, "upload_job_log"):
+            transform_tasks.watch_job.apply(args=[rid, "https://portal/cb"], task_id=rid)
+
+        reschedule.assert_called_once()
+        notify.assert_not_called()
+        assert AsyncResult(rid, app=celery_app).state == "PBS_PROGRESS"
+
+    def test_pbs_is_not_asked_more_often_than_check_interval(self, workdir):
+        rid = "rid-pt"
+        _running_log(workdir / f"{rid}.gdexws.jsonl")
+        recent = time.time() - 1
+        with patch.object(transform_tasks, "get_job_info") as pbs, \
+             patch.object(transform_tasks.watch_job, "apply_async") as reschedule, \
+             patch.object(transform_tasks, "upload_job_log"):
+            transform_tasks.watch_job.apply(args=[rid, None, 0, None, None, recent], task_id=rid)
+
+        pbs.assert_not_called()
+        assert reschedule.call_args.kwargs["args"][5] == recent
+
+    def test_known_job_id_replaces_dscheck_check_on_silent_poll(self, workdir):
+        # a long job whose dscheck row is gone is still running: PBS, not dscheck, decides
+        rid = "rid-pd"
+        _running_log(workdir / f"{rid}.gdexws.jsonl")
+        celery_app.backend.store_result(rid, {"cindex_submit": 42, "pbs_jobid": PBS_ID}, "PBS_PROGRESS")
+        with patch.object(transform_tasks, "_check_dscheck_row", return_value=None) as dscheck, \
+             patch.object(transform_tasks, "get_job_info", return_value=_pbs_info("R")) as pbs, \
+             patch.object(transform_tasks.watch_job, "apply_async") as reschedule:
+            # last_line=2: no new lines, so the job id must come from the saved meta
+            transform_tasks.watch_job.apply(args=[rid, None, 2], task_id=rid)
+
+        dscheck.assert_not_called()
+        pbs.assert_called_once_with(PBS_ID)
+        reschedule.assert_called_once()
+        status = AsyncResult(rid, app=celery_app)
+        assert status.state == "PBS_PROGRESS"
+        assert status.info["pbs_jobid"] == PBS_ID
+
+    def test_missing_dscheck_row_still_fails_before_job_id_is_known(self, workdir):
+        # phase a: the job never started (no "PBS job running" line) and its submission is gone
+        rid = "rid-pq"
+        celery_app.backend.store_result(rid, {"cindex_submit": 43}, "PENDING")
+        with patch.object(transform_tasks, "_check_dscheck_row", return_value=None), \
+             patch.object(transform_tasks, "get_job_info") as pbs, \
+             patch.object(transform_tasks.watch_job, "apply_async") as reschedule:
+            transform_tasks.watch_job.apply(args=[rid], task_id=rid)
+
+        pbs.assert_not_called()
+        reschedule.assert_not_called()
+        status = AsyncResult(rid, app=celery_app)
+        assert status.state == "PBS_FAILURE_REPORTED"
+        assert "cindex 43" in status.info["msg"]
+
+    def test_log_without_job_id_never_asks_pbs(self, workdir):
+        # PBS_JOBID was empty (e.g. script run outside PBS): nothing to ask
+        rid = "rid-pz"
+        _write_jsonl(workdir / f"{rid}.gdexws.jsonl", [_pbs_line("PBS job running", pbs_jobid="")])
+        with patch.object(transform_tasks, "get_job_info") as pbs, \
+             patch.object(transform_tasks.watch_job, "apply_async"), \
+             patch.object(transform_tasks, "upload_job_log"):
+            transform_tasks.watch_job.apply(args=[rid], task_id=rid)
+
+        pbs.assert_not_called()
 
 
 class TestChainFailed:

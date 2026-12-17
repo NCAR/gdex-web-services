@@ -32,6 +32,7 @@ from app.schemas.models import TransformRequest
 from app.tasks.callback_task import notify_callback, mark_callback_waiting
 from app.tasks.portal.common import job_response
 from app.utils import create_transform_payload, create_pbs_script, upload_job_log
+from app.utils.pbs_job_status import JobNotFound, get_job_info
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +45,8 @@ WORKDIR = str(Path("/glade/campaign/collections/gdex/data/exchange/Web-services/
 # Terminal process_message values echoed by the PBS script (app/utils/pbs.py)
 PBS_COMPLETED = "PBS job completed"
 PBS_FAILED = "PBS job failed"
+# First line the running job writes; carries pbs_jobid, which the watcher uses to ask PBS
+PBS_RUNNING = "PBS job running"
 
 # Custom Celery states. 
 # Only PENDING/STARTED/SUCCESS/FAILURE/RETRY/REVOKED are Celery built-ins.
@@ -58,6 +61,9 @@ HEARTBEAT_INT = 12 * 60 * 60  # seconds
 # create_boreas_artifacts retries for seconds, so a request whose ":artifacts" step still has not
 # succeeded after this long never got its chain run: the watcher fails it and stops.
 CHAIN_DEADLINE_INT = 10 * 60  # seconds
+# How often the watcher asks the PBS WebAPI about the job once it knows the PBS job id.
+# The log is still read every READ_JSONL_INT; PBS only needs asking now and then.
+PBS_CHECK_INT = 60  # seconds
 
 # pgadd/pgget log flags: log errors but never EXITLG — sys.exit(1) would kill the
 # worker process (WorkerLostError) instead of failing/retrying the task normally.
@@ -221,6 +227,51 @@ def _read_complete_jsons(log_path: Path) -> list:
     return json_lines
 
 
+def _find_terminal_line(json_lines: list) -> Optional[dict]:
+    """Return the first "PBS job completed"/"PBS job failed" line, or None."""
+    for jline in json_lines:
+        if jline.get("process_message") in (PBS_COMPLETED, PBS_FAILED):
+            return jline
+    return None
+
+
+def _send_final_callback(external_job_id: str, callback_url: Optional[str], status: str, result: dict) -> None:
+    """Queue the one final portal callback for this request (no-op without a callback URL)."""
+    if not callback_url:
+        return
+    call_back_json = job_response(
+        task_id=external_job_id, status=status, result=result,
+        job_type="transform", completed=datetime.now(timezone.utc).isoformat(),
+    )
+    notify_callback.apply_async(
+        args=[call_back_json, callback_url],
+        task_id=f"{external_job_id}:callback-final",
+    )
+
+
+def _pbs_job_ended(pbs_jobid: str) -> Optional[dict]:
+    """Ask the PBS WebAPI whether the job has ended.
+
+    Returns None while the job is alive (queued, held, running, or a state PBS reports
+    inconsistently), and a dict describing the end once it is over:
+        {"summary": ..., "exit_status": ...}   finished (letter "F")
+        {"summary": "...not found...", "exit_status": None}   PBS has no record of it
+    A WebAPI problem (down, bad token, GraphQL error) also returns None: it says nothing
+    about the job, so the watcher keeps polling rather than failing a healthy job.
+    """
+    try:
+        info = get_job_info(pbs_jobid)
+    except JobNotFound:
+        return {"summary": "PBS has no record of the job (purged from history?)", "exit_status": None}
+    except Exception:
+        # WebAPIError, a missing token, or anything else from the WebAPI call
+        logger.warning(f"Could not check PBS job {pbs_jobid}; will try again", exc_info=True)
+        return None
+    if info["letter"] == "F":
+        return {"summary": info["summary"], "exit_status": info["exit_status"]}
+    return None
+
+
 @celery_app.task
 def chain_failed(request, exc, traceback, external_job_id: str, callback_url: Optional[str] = None) -> None:
     """Error handler (link_error) for the build -> curl -> qsub chain.
@@ -265,7 +316,8 @@ def chain_failed(request, exc, traceback, external_job_id: str, callback_url: Op
 
 @celery_app.task(bind=True, track_started=False)
 def watch_job(self, external_job_id: str, callback_url: Optional[str] = None, last_line: int = 0,
-              last_refresh: Optional[float] = None, started_at: Optional[float] = None):
+              last_refresh: Optional[float] = None, started_at: Optional[float] = None,
+              last_pbs_check: Optional[float] = None):
     """Tail {external_job_id}.gdexws.jsonl and mirror it into this task's state.
 
     Each run is one jsonl file read: if the job hasn't finished, the task
@@ -302,9 +354,19 @@ def watch_job(self, external_job_id: str, callback_url: Optional[str] = None, la
 
 
     Possible task handling issues:
-    1. The task keeps rescheduling if the PBS job never writes a terminal line, potentially leading to an infinite loop.
-        Solution: check if the PBS job still exists in the watcher before rescheduling.
-        That check needs cindex_submit, so a request whose chain never ran has no PBS job to
+    1. The task keeps rescheduling if the PBS job never writes a terminal line, potentially leading to an infinite loop
+       (e.g. PBS kills it at its walltime, it is qdel'ed, or its node fails: the script's last echo never runs).
+        Solution: check the PBS job is still alive before rescheduling, in two phases:
+          a. Before the PBS job id is known (job queued, log not written yet): the qsub dscheck row
+             (cindex_submit) must still exist; a missing row means the submission is gone.
+          b. Once the job's "PBS job running" line gives pbs_jobid (saved in meta, like cindex_submit):
+             ask the PBS WebAPI (app/utils/pbs_job_status.py) at most every PBS_CHECK_INT. The dscheck
+             row is no longer checked: it does not reliably last as long as a long-running job.
+             If PBS says the job finished (or has no record of it) and the log still has no terminal
+             line after a re-read, the job ended without finishing: PBS_FAILURE_REPORTED (with the
+             PBS exit status), final callback, stop. A WebAPI error is not treated as a job failure:
+             the watcher logs it and keeps polling.
+        Phase a needs cindex_submit, so a request whose chain never ran has no PBS job to
         check: if CHAIN_DEADLINE_INT after the first poll the ":artifacts" step has still not
         succeeded (and no PBS job was submitted), the watcher marks the request FAILURE,
         sends the final callback, revokes the chain steps and stops. Later chain steps are
@@ -338,15 +400,22 @@ def watch_job(self, external_job_id: str, callback_url: Optional[str] = None, la
     prev_result = self.AsyncResult(external_job_id)
     prev_meta = prev_result.info
     cindex_submit = prev_meta.get("cindex_submit") if isinstance(prev_meta, dict) else None
+    # PBS job id, learned from the job's "PBS job running" line and kept in meta the same way
+    pbs_jobid = prev_meta.get("pbs_jobid") if isinstance(prev_meta, dict) else None
 
     def _meta(meta: dict) -> dict:
-        return {**meta, "cindex_submit": cindex_submit} if cindex_submit is not None else meta
+        # reads cindex_submit/pbs_jobid when called, so a value learned later in this poll is kept
+        result = dict(meta)
+        if cindex_submit is not None:
+            result["cindex_submit"] = cindex_submit
+        if pbs_jobid is not None:
+            result["pbs_jobid"] = pbs_jobid
+        return result
 
-    # Check the PBS job still exists before looking at the log. This runs even while the log
-    # is not written yet, so a job cancelled while still queued is caught too. The dscheck row
-    # lives from the qsub insert (C queued, R running/complete) until cron removes it ~2 min
-    # after completion, so a missing row means the job is gone. Until the ":qsub" step has
-    # finished there is no cindex_submit and nothing to check.
+    # Phase a (see docstring): until the PBS job id is known, check the qsub dscheck row still
+    # exists. This runs even while the log is not written yet, so a submission cancelled while
+    # still queued is caught too. Until the ":qsub" step has finished there is no cindex_submit
+    # and nothing to check. Once pbs_jobid is known, PBS itself is asked instead (below).
     try:
         if cindex_submit is None:
             check_qsub = AsyncResult(f"{external_job_id}:qsub", app=celery_app)
@@ -359,8 +428,8 @@ def watch_job(self, external_job_id: str, callback_url: Optional[str] = None, la
                     meta=_meta(prev_meta if isinstance(prev_meta, dict) else {}),
                 )
 
-        # qsub exists: check the dscheck row for the submitted job
-        if cindex_submit is not None:
+        # qsub exists but the job has not reported its PBS job id yet: check the dscheck row
+        if cindex_submit is not None and pbs_jobid is None:
             dscheck_status = _check_dscheck_row(cindex_submit)
 
             # If dscheck_status is None, it means the row for this cindex_submit is not found
@@ -368,15 +437,7 @@ def watch_job(self, external_job_id: str, callback_url: Optional[str] = None, la
                 msg = f"Did not find dscheck row for cindex {cindex_submit} for PBS job"
                 self.update_state(state=STATE_PBS_FAILURE_REPORTED, meta=_meta({"msg": msg}))
                 # tell the portal too, otherwise a job cancelled in the background is never reported
-                if callback_url:
-                    call_back_json = job_response(
-                        task_id=external_job_id, status=STATE_PBS_FAILURE_REPORTED, result={"msg": msg},
-                        job_type="transform", completed=datetime.now(timezone.utc).isoformat(),
-                    )
-                    notify_callback.apply_async(
-                        args=[call_back_json, callback_url],
-                        task_id=f"{external_job_id}:callback-final",
-                    )
+                _send_final_callback(external_job_id, callback_url, STATE_PBS_FAILURE_REPORTED, {"msg": msg})
                 raise Ignore()
     except Ignore:
         # re-raise the Ignore exception to avoid get caught by the generic Exception handler
@@ -406,15 +467,7 @@ def watch_job(self, external_job_id: str, callback_url: Optional[str] = None, la
             celery_app.control.revoke([f"{external_job_id}:{step}" for step in STEP_NAMES[:3]])
         except Exception:
             logger.exception(f"Could not revoke the chain steps of external_job_id={external_job_id}")
-        if callback_url:
-            call_back_json = job_response(
-                task_id=external_job_id, status="FAILURE", result={"msg": msg},
-                job_type="transform", completed=datetime.now(timezone.utc).isoformat(),
-            )
-            notify_callback.apply_async(
-                args=[call_back_json, callback_url],
-                task_id=f"{external_job_id}:callback-final",
-            )
+        _send_final_callback(external_job_id, callback_url, "FAILURE", {"msg": msg})
         raise Ignore()
 
     # if log does not exist
@@ -422,7 +475,8 @@ def watch_job(self, external_job_id: str, callback_url: Optional[str] = None, la
         # change state to PENDING
         self.update_state(state="PENDING", meta=_meta({"msg": "log file not written yet"}))
         # reschedule the watch to check again later (the write above refreshed the TTL)
-        _reschedule_watch(self, external_job_id, callback_url, last_line, SEARCH_JSONL_INT, time.time(), started_at)
+        _reschedule_watch(self, external_job_id, callback_url, last_line, SEARCH_JSONL_INT, time.time(),
+                          started_at, last_pbs_check)
 
     # Read the new log entries from the last processed line onward
     json_lines = _read_complete_jsons(log_path)
@@ -430,81 +484,105 @@ def watch_job(self, external_job_id: str, callback_url: Optional[str] = None, la
     new_last_line = len(json_lines)
 
     # If there is new json line, re-upload the whole log to Boreas.
-    # Best effort: a Boreas problem must not fail a healthy job.
     if new_json_lines:
-        try:
-            upload_job_log("transform", external_job_id, json_lines)
-        except Exception:
-            logger.exception(f"Failed to upload log to Boreas for external_job_id={external_job_id}")
+        _upload_whole_log_boreas(external_job_id, json_lines)
 
-    # if no new json lines, keep the state; only re-save it every HEARTBEAT_INT so the
-    # result key's TTL does not expire while the job is silent
-    if not new_json_lines:
-        now = time.time()
-        if last_refresh is None:
-            last_refresh = now  # first silent poll: start the heartbeat clock
-        elif now - last_refresh >= HEARTBEAT_INT:
-            prev = self.AsyncResult(external_job_id)
-            # PENDING can be real (log exists but has no complete line yet, state written by
-            # the "log file not written yet" branch, with meta) or an expired/missing key
-            # (no meta). Only the first has anything to restore.
-            if prev.info:
-                self.update_state(
-                    state=prev.state,
-                    meta={**(prev.info or {}),
-                          "last_polled_at": datetime.now(timezone.utc).isoformat()},
-                )
-            last_refresh = now
-        _reschedule_watch(self, external_job_id, callback_url, last_line, READ_JSONL_INT, last_refresh, started_at)
+    # learn the PBS job id from the job's "PBS job running" line (saved via _meta below)
+    for jline in new_json_lines:
+        if jline.get("process_message") == PBS_RUNNING and jline.get("pbs_jobid"):
+            pbs_jobid = jline["pbs_jobid"]
 
     # identify terminal lines (PBS_COMPLETED or PBS_FAILED) for PBS job completion state
-    for jline in new_json_lines:
-        msg = jline.get("process_message")
-        if msg in (PBS_COMPLETED, PBS_FAILED):
-            # Terminal line: the PBS job has finished, successfully or not
-            if msg == PBS_COMPLETED:
-                job_status = "SUCCESS"
-                self.update_state(
-                    state=job_status,
-                    meta=_meta({"msg": f"Completed successfully. Check the {log_path} for details."})
-                )
-            else:
-                job_status = STATE_PBS_FAILURE_REPORTED
-                self.update_state(
-                    state=job_status,  # FAILURE state is reserved for celery worker errors
-                    meta=_meta({"msg": f"Completed with exit code 1 during transform. Check the {log_path} for details."})
-                )
+    terminal = _find_terminal_line(new_json_lines)
 
-            # the "job_status" is the same state name written above (SUCCESS or PBS_FAILURE_REPORTED)
-            # which is what we report back to the callback and ultimately to the client
-            # result is the JSONL line itself (command, time_of_process, level, ...)
-            call_back_json = job_response(
-                task_id=external_job_id, status=job_status, result=jline,
-                job_type="transform", completed=datetime.now(timezone.utc).isoformat(),
+    # Phase b (see docstring): no terminal line yet, so ask PBS (at most every PBS_CHECK_INT)
+    # whether the job is still alive
+    if (terminal is None and pbs_jobid
+            and (last_pbs_check is None or time.time() - last_pbs_check >= PBS_CHECK_INT)):
+        last_pbs_check = time.time()
+        ended = _pbs_job_ended(pbs_jobid)
+        if ended is not None:
+            # the job may have written its terminal line between the read above and the PBS check
+            json_lines = _read_complete_jsons(log_path)
+            if len(json_lines) > new_last_line:
+                _upload_whole_log_boreas(external_job_id, json_lines)
+            terminal = _find_terminal_line(json_lines[new_last_line:])
+            if terminal is None:
+                # the job is over but never wrote its last line: it was stopped from outside
+                msg = (f"PBS job {pbs_jobid} ended ({ended['summary']}) without writing "
+                       f"'{PBS_COMPLETED}' or '{PBS_FAILED}' to {log_path}; it was likely killed "
+                       "(walltime limit, qdel, or node failure).")
+                result = {"msg": msg, "pbs_jobid": pbs_jobid, "exit_status": ended["exit_status"]}
+                self.update_state(state=STATE_PBS_FAILURE_REPORTED, meta=_meta(result))
+                _send_final_callback(external_job_id, callback_url, STATE_PBS_FAILURE_REPORTED, result)
+                raise Ignore()
+
+    if terminal is not None:
+        # Terminal line: the PBS job has finished, successfully or not
+        if terminal.get("process_message") == PBS_COMPLETED:
+            job_status = "SUCCESS"
+            self.update_state(
+                state=job_status,
+                meta=_meta({"msg": f"Completed successfully. Check the {log_path} for details."})
+            )
+        else:
+            job_status = STATE_PBS_FAILURE_REPORTED
+            self.update_state(
+                state=job_status,  # FAILURE state is reserved for celery worker errors
+                meta=_meta({"msg": f"Completed with exit code 1 during transform. Check the {log_path} for details."})
             )
 
-            if callback_url:  # only if one was provided in the payload
-                notify_callback.apply_async(
-                    args=[call_back_json, callback_url],
-                    task_id=f"{external_job_id}:callback-final",
-                )
-            # after notifying the callback, we can stop watching as the job has reached a terminal state
-            # Ignore (no reschedule) keeps the state/meta written above; a return would overwrite them with SUCCESS
-            raise Ignore()
+        # the "job_status" is the same state name written above (SUCCESS or PBS_FAILURE_REPORTED)
+        # which is what we report back to the callback and ultimately to the client
+        # result is the JSONL line itself (command, time_of_process, level, ...)
+        _send_final_callback(external_job_id, callback_url, job_status, terminal)
+        # after notifying the callback, we can stop watching as the job has reached a terminal state
+        # Ignore (no reschedule) keeps the state/meta written above; a return would overwrite them with SUCCESS
+        raise Ignore()
 
-    # only update the state with the latest entry if there are new entries
-    latest = new_json_lines[-1]
-    self.update_state(state=jsonl_to_celery_state(latest), meta=_meta(latest))
+    # new entries but none terminal: mirror the latest one into the state
+    if new_json_lines:
+        latest = new_json_lines[-1]
+        self.update_state(state=jsonl_to_celery_state(latest), meta=_meta(latest))
+        _reschedule_watch(self, external_job_id, callback_url, new_last_line, READ_JSONL_INT, time.time(),
+                          started_at, last_pbs_check)
 
-    _reschedule_watch(self, external_job_id, callback_url, new_last_line, READ_JSONL_INT, time.time(), started_at)
+    # no new json lines: keep the state; only re-save it every HEARTBEAT_INT so the
+    # result key's TTL does not expire while the job is silent
+    now = time.time()
+    if last_refresh is None:
+        last_refresh = now  # first silent poll: start the heartbeat clock
+    elif now - last_refresh >= HEARTBEAT_INT:
+        prev = self.AsyncResult(external_job_id)
+        # PENDING can be real (log exists but has no complete line yet, state written by
+        # the "log file not written yet" branch, with meta) or an expired/missing key
+        # (no meta). Only the first has anything to restore.
+        if prev.info:
+            self.update_state(
+                state=prev.state,
+                meta={**(prev.info or {}),
+                      "last_polled_at": datetime.now(timezone.utc).isoformat()},
+            )
+        last_refresh = now
+    _reschedule_watch(self, external_job_id, callback_url, last_line, READ_JSONL_INT, last_refresh,
+                      started_at, last_pbs_check)
+
+
+def _upload_whole_log_boreas(external_job_id: str, json_lines: list) -> None:
+    """Re-upload the whole log to Boreas. Best effort: a Boreas problem must not fail a healthy job."""
+    try:
+        upload_job_log("transform", external_job_id, json_lines)
+    except Exception:
+        logger.exception(f"Failed to upload log to Boreas for external_job_id={external_job_id}")
 
 
 def _reschedule_watch(task, external_job_id: str, callback_url: Optional[str], last_line: int, countdown: int,
-                      last_refresh: Optional[float] = None, started_at: Optional[float] = None):
+                      last_refresh: Optional[float] = None, started_at: Optional[float] = None,
+                      last_pbs_check: Optional[float] = None):
     """Queue the next watch_job poll (a manual retry) under the same task id, then stop this
     run without writing a result ("Ignore()" keeps the current state/meta)."""
     watch_job.apply_async(
-        args=[external_job_id, callback_url, last_line, last_refresh, started_at],
+        args=[external_job_id, callback_url, last_line, last_refresh, started_at, last_pbs_check],
         task_id=task.request.id,
         countdown=countdown,
     )
