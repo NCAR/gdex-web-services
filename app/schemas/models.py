@@ -155,6 +155,29 @@ class TransformRequest(BaseModel):
                                 "target": "exchange_space_folder('<UcarAccount>-<ProjAbbreviation>')"
                             }
                         ]
+                    },
+                    {
+                        "Files": [],
+                        "Commands": [
+                            {
+                                "command": "create_group",
+                                "source": "/glade/campaign/collections/gdex/data/exchange/jdoe-d430681",
+                                "output": "/glade/campaign/collections/gdex/data/exchange/jdoe-d430681",
+                                "include": ["diag.*.nc", "history.*.nc"],
+                                "exclude": ["tmp*"]
+                            }
+                        ]
+                    },
+                    {
+                        "Files": [],
+                        "Commands": [
+                            {
+                                "command": "exchange_to_archive",
+                                "group-json": "/glade/campaign/collections/gdex/data/exchange/jdoe-d430681/group_settings.json",
+                                "dataset-id": "d430681",
+                                "storage": "glade"
+                            }
+                        ]
                     }
                 ],
                 "CallbackUrl": "https://gdex.ucar.edu/submitportal/gdex-services-event/",
